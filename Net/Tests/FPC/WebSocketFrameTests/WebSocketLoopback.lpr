@@ -10,7 +10,13 @@ begin
   Opens:=0;
   Ready:=TEvent.Create(nil,True,False,'');
   try
-    S:=TCrossWebSocketServer.Create(2,False);S.Addr:='127.0.0.1';S.Port:=0;Port:=0;
+    if ParamStr(2)='strict-constructor' then
+      S:=TCrossWebSocketServer.Create(2,False,False)
+    else
+      S:=TCrossWebSocketServer.Create(2,False);
+    if ParamStr(2)='strict-property' then
+      (S as TCrossWebSocketServer).AllowUnmaskedFrames:=False;
+    S.Addr:='127.0.0.1';S.Port:=0;Port:=0;
     S.OnOpen(procedure(const C:ICrossWebSocketConnection)
       begin
         AtomicIncrement(Opens);

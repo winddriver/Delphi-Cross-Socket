@@ -360,6 +360,7 @@ type
   }
   TCrossWebSocketServer = class(TCrossHttpServer, ICrossWebSocketServer)
   private
+    FAllowUnmaskedFrames: Boolean;
     FOnOpenEvents: TList<TWsServerOnOpen>;
     FOnOpenEventsLock: ILock;
 
@@ -398,7 +399,9 @@ type
     function PrepareWebSocketUpgrade(const AConnection: ICrossWebSocketConnection;
       const ARequest: ICrossHttpRequest; const AResponse: ICrossHttpResponse): Boolean; virtual;
   public
-    constructor Create(const AIoThreads: Integer; const ASsl: Boolean); override;
+    constructor Create(const AIoThreads: Integer; const ASsl: Boolean); overload; override;
+    constructor Create(const AIoThreads: Integer; const ASsl: Boolean;
+      const AAllowUnmaskedFrames: Boolean); reintroduce; overload;
     destructor Destroy; override;
 
     function OnOpen(const ACallback: TWsServerOnOpen): ICrossWebSocketServer;
@@ -407,6 +410,10 @@ type
 
     function OnPing(const ACallback: TWsServerOnPing): ICrossWebSocketServer;
     function OnPong(const ACallback: TWsServerOnPong): ICrossWebSocketServer;
+
+    // 默认 True，兼容无 mask 的业务认证消息及其他帧；False 恢复严格校验。
+    // 启动前设置，连接创建时复制配置，不影响已有连接。
+    property AllowUnmaskedFrames: Boolean read FAllowUnmaskedFrames write FAllowUnmaskedFrames;
   end;
 
 implementation
@@ -457,7 +464,7 @@ begin
     procedure
     begin
       FWsSender.FailProtocol(FWsParser.ErrorCode);
-    end);
+    end, (AOwner as TCrossWebSocketServer).AllowUnmaskedFrames);
   FWsParser.Role := wprServer;
   FWsParser.AllowedRsvBits := 0;
   FWsParser.CheckTextUtf8 := True;
@@ -791,6 +798,7 @@ end;
 constructor TCrossWebSocketServer.Create(const AIoThreads: Integer; const ASsl: Boolean);
 begin
   inherited Create(AIoThreads, ASsl);
+  FAllowUnmaskedFrames := True;
 
   FOnOpenEvents := TList<TWsServerOnOpen>.Create;
   FOnOpenEventsLock := TLock.Create;
@@ -806,6 +814,13 @@ begin
 
   FOnPongEvents := TList<TWsServerOnPong>.Create;
   FOnPongEventsLock := TLock.Create;
+end;
+
+constructor TCrossWebSocketServer.Create(const AIoThreads: Integer; const ASsl: Boolean;
+  const AAllowUnmaskedFrames: Boolean);
+begin
+  Create(AIoThreads, ASsl);
+  FAllowUnmaskedFrames := AAllowUnmaskedFrames;
 end;
 
 destructor TCrossWebSocketServer.Destroy;
