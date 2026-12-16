@@ -179,6 +179,11 @@ type
     destructor Destroy; override;
 
     function GetSslInfo(var ASslInfo: TSslInfo): Boolean; override;
+    // Returns SSL_get_verify_result for the peer certificate (-1 when no SSL).
+    // X509_V_OK (0) = verified; any other value = unverified or not present.
+    // Callers such as Horse.Session.CrossSocket use this to populate
+    // IHorseTLSPeerCert.IsVerified without casting to the concrete class.
+    function GetPeerCertVerifyResult: LongInt;
     // 仅可在没有未完成收发的空闲连接上调整；不会追补已有缓冲。
     procedure SetSslQueueLimits(const AValue: TCrossSslQueueLimits);
   end;
@@ -838,6 +843,14 @@ end;
 function TCrossOpenSslConnection.GetSslInfo(var ASslInfo: TSslInfo): Boolean;
 begin
   Result := TSSLTools.GetSslInfo(FSslData, ASslInfo);
+end;
+
+function TCrossOpenSslConnection.GetPeerCertVerifyResult: LongInt;
+begin
+  if FSslData = nil then
+    Result := -1
+  else
+    Result := SSL_get_verify_result(FSslData);
 end;
 
 procedure TCrossOpenSslConnection._SslLock;
