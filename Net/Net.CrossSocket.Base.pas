@@ -748,6 +748,7 @@ type
     FConnectType: TConnectType;
     FConnectStatus: Integer;
     FLastNetError: Integer;
+    FPeerEOF, FProtocolEOF: Boolean;
     FRecvLock, FSentLock: ILock;
     FConnectCb: TCrossConnectionCallback;
     FConnectOp: IInterface;
@@ -757,7 +758,12 @@ type
     procedure _Close;
     procedure _CloseSocket;
   protected
+    // 只有取得关闭权的正常读结束路径可标记 EOF；本地关闭和错误均不标记。
+    procedure _CloseAfterEOF(const AProtocolEOF: Boolean = False);
+    property PeerEOF: Boolean read FPeerEOF;
+    property ProtocolEOF: Boolean read FProtocolEOF;
     procedure _LockRecv; inline;
+    function _TryLockRecv: Boolean; inline;
     procedure _UnlockRecv; inline;
 
     procedure _LockSent; inline;
@@ -2276,6 +2282,18 @@ begin
   _SetConnectStatus(AValue);
 end;
 
+procedure TCrossConnectionBase._CloseAfterEOF(const AProtocolEOF: Boolean);
+var
+  LPrevious: TConnectStatus;
+begin
+  LPrevious := _SetConnectStatus(csClosed);
+  if LPrevious = csClosed then Exit;
+  // Disconnect 先设置 csDisconnected 再 shutdown，也可能得到零字节读取。
+  FPeerEOF := LPrevious = csConnected;
+  FProtocolEOF := FPeerEOF and AProtocolEOF;
+  _Close;
+end;
+
 procedure TCrossConnectionBase.Close;
 begin
   if (_SetConnectStatus(csClosed) = csClosed) then Exit;
@@ -2713,6 +2731,11 @@ end;
 procedure TCrossConnectionBase._LockRecv;
 begin
   FRecvLock.Enter;
+end;
+
+function TCrossConnectionBase._TryLockRecv: Boolean;
+begin
+  Result := FRecvLock.TryEnter;
 end;
 
 procedure TCrossConnectionBase._LockSent;
