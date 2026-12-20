@@ -1780,6 +1780,9 @@ type
     FLastRequestLock: ILock;
     // 与 FLastRequest 共用锁，关闭后禁止再次发布请求。
     FRequestClosed: Boolean;
+    FParseDepth: Integer;
+    FReleasePending: Boolean;
+    FStreamLock: ILock;
     FMaxPendingRequests: Integer;
     FResponseObj: TCrossHttpResponse;
     FResponse: ICrossHttpResponse;
@@ -1816,7 +1819,8 @@ type
       const ACallback: TCrossConnectionCallback);
     procedure _SendQueueItem(const AItem: IHttpResponseQueueItem);
     procedure _SendContinue(const AItem: IHttpResponseQueueItem);
-    procedure _FinishQueueItem(const AItem: IHttpResponseQueueItem; const ASuccess: Boolean);
+    procedure _FinishQueueItem(const AItem: IHttpResponseQueueItem; const ASuccess: Boolean;
+      const AFinalWrite: Boolean = False);
     procedure _NotifyResponseEnd(const ARequest: ICrossHttpRequest;
       const AResponse: ICrossHttpResponse; const ACallback: TCrossConnectionCallback;
       const ASuccess: Boolean);
@@ -1888,7 +1892,7 @@ type
     FRequestHost: string;
     FRequestConnection: string;
 
-    FConnectionObj: TCrossHttpConnection;
+    FConnectionLock: ILock;
     FConnection: ICrossHttpConnection;
     FServer: TCrossHttpServer;
     FHeader: THttpHeader;
@@ -2004,13 +2008,14 @@ type
     SND_BUF_SIZE = TCrossConnection.SND_BUF_SIZE;
   private
     FConnection: ICrossHttpConnection;
-    FConnectionLock: ILock;
+    FConnectionLock, FStreamLock: ILock;
     FRequest: ICrossHttpRequest;
     FStatusCode: Integer;
     FStatusText: string;
     FHeader: THttpHeader;
     FCookies: TResponseCookies;
     FSendStatus: Integer;
+    FFinalBlock: Boolean;
     FKeepAlive: Boolean;
     FQueueItem: IHttpResponseQueueItem;
 
@@ -2024,6 +2029,11 @@ type
     procedure _Send(const AHeaderSource, ABodySource: TCrossHttpChunkDataFunc; const ACallback: TCrossConnectionCallback = nil); overload;
     {$endregion}
 
+    procedure _SendChunks(const AChunkSource: TCrossHttpChunkDataFunc;
+      const ACallback: TCrossConnectionCallback; const ACompressed: Boolean);
+    function _StreamSize(const AStream: TStream): Int64;
+    function _ReadStream(const AStream: TStream; var AOffset: Int64; ABuffer: Pointer;
+      const ACount: Integer): Integer;
     function _CheckCompress(const ABodySize: Int64; out ACompressType: TCompressType): Boolean;
 
     // TCustomMemoryStream 优化: 直接获取内存指针, 避免逐块读流
@@ -2563,6 +2573,7 @@ begin
   inherited Create(AOwner, AClientSocket, AConnectType, AHost, AConnectCb);
 
   FLastRequestLock := TLock.Create;
+  FStreamLock := TLock.Create;
   FRequestClosed := False;
 
   FServer := AOwner as TCrossHttpServer;
@@ -2594,25 +2605,18 @@ end;
 
 destructor TCrossHttpConnection.Destroy;
 begin
-  if (FLastRequest <> nil) then
-  begin
-    (FLastRequest as TCrossHttpRequest).FConnectionObj := nil;
-    (FLastRequest as TCrossHttpRequest).FConnection := nil;
-  end;
-  FLastRequest := nil;
-
-  if (FRequest <> nil) then
-    (FRequest as TCrossHttpRequest).FConnection := nil;
-
-  if (FResponse <> nil) then
+  if FResponseQueueLock <> nil then
   begin
     FResponseQueueLock.Enter;
     try
-      (FResponse as TCrossHttpResponse).FConnection := nil;
+      if FLastRequest <> nil then (FLastRequest as TCrossHttpRequest).FConnection := nil;
+      if FRequest <> nil then (FRequest as TCrossHttpRequest).FConnection := nil;
+      if FResponse <> nil then (FResponse as TCrossHttpResponse).FConnection := nil;
     finally
       FResponseQueueLock.Leave;
     end;
   end;
+  FLastRequest := nil;
 
   ReleaseRequest;
   ReleaseResponse;
@@ -2641,7 +2645,13 @@ end;
 
 function TCrossHttpConnection.GetResponse: ICrossHttpResponse;
 begin
-  Result := FResponse;
+  FLastRequestLock.Enter;
+  try
+    if FRequestClosed then Exit(nil);
+    Result := FResponse;
+  finally
+    FLastRequestLock.Leave;
+  end;
 end;
 
 function TCrossHttpConnection.GetServer: ICrossHttpServer;
@@ -2658,11 +2668,39 @@ end;
 
 procedure TCrossHttpConnection.ParseRecvData(var ABuf: Pointer;
   var ALen: Integer);
+var
+  LRelease: Boolean;
 begin
-  if (FHttpParser <> nil) then
-    FHttpParser.Decode(ABuf, ALen)
-  else
-    ALen := 0;
+  // 关闭可来自另一线程，也可从正文策略中重入。只保护解析引用的寿命，
+  // 不在锁内调用解析器、业务回调或等待正在接收的线程。
+  FLastRequestLock.Enter;
+  try
+    if FRequestClosed or (FHttpParser = nil) then
+    begin
+      ALen := 0;
+      Exit;
+    end;
+    Inc(FParseDepth);
+  finally
+    FLastRequestLock.Leave;
+  end;
+  try
+    FHttpParser.Decode(ABuf, ALen);
+  finally
+    FLastRequestLock.Enter;
+    try
+      Dec(FParseDepth);
+      LRelease := FReleasePending and (FParseDepth = 0);
+      if LRelease then FReleasePending := False;
+    finally
+      FLastRequestLock.Leave;
+    end;
+    if LRelease then
+    begin
+      ReleaseRequest;
+      ReleaseResponse;
+    end;
+  end;
 end;
 
 procedure TCrossHttpConnection.ReleaseRequest;
@@ -2679,8 +2717,9 @@ end;
 
 procedure TCrossHttpConnection.InternalClose;
 var
-  LLastRequest: ICrossHttpRequest;
-  LRequestObj: TCrossHttpRequest;
+  LLastRequest, LCurrentRequest: ICrossHttpRequest;
+  LCurrentResponse: ICrossHttpResponse;
+  LRelease: Boolean;
   LItems: TArray<IHttpResponseQueueItem>;
   LItem: IHttpResponseQueueItem;
   LRequest: ICrossHttpRequest;
@@ -2692,25 +2731,14 @@ begin
     // 先禁止发布，再清理解析字段；与 _OnParseSuccess 捕获接口互斥。
     FRequestClosed := True;
     LLastRequest := FLastRequest;
+    LCurrentRequest := FRequest;
+    LCurrentResponse := FResponse;
+    LRelease := FParseDepth = 0;
+    FReleasePending := not LRelease;
   finally
     FLastRequestLock.Leave;
   end;
 
-  // 保留完整请求数据，解除它对连接的反向引用以打破循环引用。
-  if (LLastRequest <> nil) then
-  begin
-    LRequestObj := LLastRequest as TCrossHttpRequest;
-    LRequestObj.FConnectionObj := nil;
-    LRequestObj.FConnection := nil;
-  end;
-
-  // 下一请求尚未完成时，当前解析请求与最近完整请求可能不同。
-  if (FRequest <> nil) then
-  begin
-    LRequestObj := FRequest as TCrossHttpRequest;
-    LRequestObj.FConnectionObj := nil;
-    LRequestObj.FConnection := nil;
-  end;
   LItems := nil;
   if (FResponseQueueLock <> nil) and (FResponseQueue <> nil) then
   begin
@@ -2718,15 +2746,18 @@ begin
     try
       // 关闭与 ready 接纳共用锁，迟发响应不能观察到已清空的请求字段。
       FResponseQueueClosed := True;
-      if FResponse <> nil then
-        (FResponse as TCrossHttpResponse).FConnection := nil;
+      if LLastRequest <> nil then
+        (LLastRequest as TCrossHttpRequest).FConnection := nil;
+      if LCurrentRequest <> nil then
+        (LCurrentRequest as TCrossHttpRequest).FConnection := nil;
+      if LCurrentResponse <> nil then
+        (LCurrentResponse as TCrossHttpResponse).FConnection := nil;
       if FActiveResponse <> nil then
       begin
         if FActiveResponse.Response <> nil then
           (FActiveResponse.Response as TCrossHttpResponse).FConnection := nil;
         if FActiveResponse.Request <> nil then
         begin
-          (FActiveResponse.Request as TCrossHttpRequest).FConnectionObj := nil;
           (FActiveResponse.Request as TCrossHttpRequest).FConnection := nil;
         end;
         // 在途 Source 和清理回调须保留到物理完成，不能提前释放发送缓冲。
@@ -2736,8 +2767,11 @@ begin
       FResponseQueueLock.Leave;
     end;
   end;
-  ReleaseRequest;
-  ReleaseResponse;
+  if LRelease then
+  begin
+    ReleaseRequest;
+    ReleaseResponse;
+  end;
 
   try
     for LItem in LItems do
@@ -2795,7 +2829,6 @@ begin
       (LItem.Response as TCrossHttpResponse).FConnection := nil;
     if LItem.Request <> nil then
     begin
-      (LItem.Request as TCrossHttpRequest).FConnectionObj := nil;
       (LItem.Request as TCrossHttpRequest).FConnection := nil;
     end;
   end;
@@ -2897,7 +2930,9 @@ procedure TCrossHttpConnection._SendQueueItem(const AItem: IHttpResponseQueueIte
 var
   LConnection: ICrossHttpConnection;
   LSender: TCrossConnectionCallback;
+  LFinalWrite: Boolean;
 begin
+  LFinalWrite := False;
   if (AItem as THttpResponseQueueItem).FContinuePending then
   begin
     _SendContinue(AItem);
@@ -2923,10 +2958,11 @@ begin
       finally
         FResponseQueueLock.Leave;
       end;
-      if LCompleted or not ASuccess or LClosed then
+      if LCompleted or not ASuccess or LClosed or LFinalWrite then
       begin
         try
-          if not LCompleted then _FinishQueueItem(AItem, False);
+          if not LCompleted then
+            _FinishQueueItem(AItem, ASuccess and LFinalWrite, LFinalWrite);
         finally
           LSender := nil;
           LConnection := nil;
@@ -2965,6 +3001,7 @@ begin
       end;
 
       // 每次物理写单独结算；同步完成后抛出的异常不能再失败同一次写。
+      LFinalWrite := (AItem.Response as TCrossHttpResponse).FFinalBlock;
       LWriteDone := 0;
       LWriteCallback :=
         procedure(const C: ICrossConnection; const OK: Boolean)
@@ -3002,7 +3039,7 @@ begin
 end;
 
 procedure TCrossHttpConnection._FinishQueueItem(
-  const AItem: IHttpResponseQueueItem; const ASuccess: Boolean);
+  const AItem: IHttpResponseQueueItem; const ASuccess, AFinalWrite: Boolean);
 var
   LConnection: ICrossHttpConnection;
   LRequest: ICrossHttpRequest;
@@ -3017,8 +3054,11 @@ begin
   try
     // 已结算的迟到完成不能复位另一条响应占用的发送状态。
     if AItem.Completed then Exit;
-    LSuccess := ASuccess and not FResponseQueueClosed
-      and not (ConnectStatus in [csDisconnected, csClosed]);
+    // 对端收到响应后的 FIN 可能先于物理写完成通知到达。仅认可最后一块实际写成功且对端正常结束，
+    // 本地主动关闭、复位、半途断线和升级握手仍按原规则失败。
+    LSuccess := ASuccess and ((not FResponseQueueClosed
+      and not (ConnectStatus in [csDisconnected, csClosed]))
+      or (AFinalWrite and PeerEOF and (not Ssl or ProtocolEOF) and (AItem.StatusCode >= 200)));
     LNeedDisconnect := not LSuccess or not AItem.KeepAlive;
     LRequest := AItem.Request;
     LResponse := AItem.Response;
@@ -4861,7 +4901,7 @@ end;
 
 constructor TCrossHttpRequest.Create(const AConnection: TCrossHttpConnection);
 begin
-  FConnectionObj := AConnection;
+  FConnectionLock := AConnection.FResponseQueueLock;
   FConnection := AConnection;
   FServer := FConnection.Owner as TCrossHttpServer;
 
@@ -4923,7 +4963,12 @@ end;
 
 function TCrossHttpRequest.GetConnection: ICrossHttpConnection;
 begin
-  Result := FConnection;
+  FConnectionLock.Enter;
+  try
+    Result := FConnection;
+  finally
+    FConnectionLock.Leave;
+  end;
 end;
 
 function TCrossHttpRequest.GetContentEncoding: string;
@@ -5384,7 +5429,7 @@ begin
       FContentLength := -1;
 
     // RFC 9112 §3.2：HTTP/1.1 要求 Host，同名字段不能被合并或只使用第一项。
-    FHostPort := GetConnection.Server.Port;
+    FHostPort := FServer.Port;
     if FHeader.GetHeaderValues(HEADER_HOST, LHosts) then
     begin
       if Length(LHosts) <> 1 then Exit(False);
@@ -5393,7 +5438,7 @@ begin
       begin
         if (FHttpVerNum = 11) and (FRawPathAndQuery <> '*') then Exit(False);
       end else
-      if not _ParseRequestHost(FRequestHost, GetConnection.Server.Port, FHostName, FHostPort) then Exit(False);
+      if not _ParseRequestHost(FRequestHost, FServer.Port, FHostName, FHostPort) then Exit(False);
     end else
     if FHttpVerNum = 11 then Exit(False);
 
@@ -5468,6 +5513,7 @@ constructor TCrossHttpResponse.Create(const AConnection: TCrossHttpConnection;
   const AQueueItem: IHttpResponseQueueItem);
 begin
   FConnectionLock := AConnection.FResponseQueueLock;
+  FStreamLock := AConnection.FStreamLock;
   FConnection := AConnection;
   FRequest := ARequest;
   FQueueItem := AQueueItem;
@@ -5623,7 +5669,7 @@ procedure TCrossHttpResponse.Send(const ABody: TStream;
 var
   LCompressType: TCompressType;
 begin
-  if (ABody <> nil) and _CheckCompress(ABody.Size, LCompressType) then
+  if (ABody <> nil) and _CheckCompress(_StreamSize(ABody), LCompressType) then
     SendZCompress(ABody, AOffset, ACount, LCompressType, ACallback)
   else
     SendNoCompress(ABody, AOffset, ACount, ACallback);
@@ -5650,6 +5696,12 @@ end;
 procedure TCrossHttpResponse.SendNoCompress(
   const AChunkSource: TCrossHttpChunkDataFunc;
   const ACallback: TCrossConnectionCallback);
+begin
+  _SendChunks(AChunkSource, ACallback, False);
+end;
+
+procedure TCrossHttpResponse._SendChunks(const AChunkSource: TCrossHttpChunkDataFunc;
+  const ACallback: TCrossConnectionCallback; const ACompressed: Boolean);
 {
 HTTP头\r\n\r\n
 块尺寸\r\n
@@ -5676,8 +5728,10 @@ begin
     _SendHeaders(-1, ACallback);
     Exit;
   end;
-  // 先取出第一个数据块
-  // 如果有数据才需要使用 chunked 方式发送数据
+  // 压缩流即使为空也有编码输出，无需抢在队列前面的响应之前读取源流。
+  if ACompressed then
+    LChunked := True
+  else
   if Assigned(AChunkSource) then
   begin
     LSourceError := '';
@@ -5724,7 +5778,7 @@ begin
       case LChunkState of
         csHead:
           begin
-            if LIsFirstChunk then
+            if LIsFirstChunk and not ACompressed then
             begin
               LIsFirstChunk := False;
               LChunkHeader := [];
@@ -5738,6 +5792,7 @@ begin
                 or (LChunkSize <= 0) then
               begin
                 LChunkState := csDone;
+                FFinalBlock := True;
 
                 AData^ := @CHUNK_END[0];
                 ADataSize^ := Length(CHUNK_END);
@@ -5747,7 +5802,12 @@ begin
                 Exit;
               end;
 
-              LChunkHeader := [13, 10];
+              if LIsFirstChunk then
+              begin
+                LIsFirstChunk := False;
+                LChunkHeader := nil;
+              end else
+                LChunkHeader := [13, 10];
             end;
 
             // FPC编译器在Linux下有BUG(FPC 3.3.1)
@@ -5823,6 +5883,36 @@ begin
   SendOpenedHttpFile(Self, AFileName, LModified, LStream, ACallback);
 end;
 
+function FileTagMatches(const ACondition, ATag: string): Boolean;
+var
+  LExpected, LItem: string;
+  LStart, i: Integer;
+  LQuoted: Boolean;
+begin
+  if ACondition.Trim = '*' then Exit(True);
+  Result := False;
+  LExpected := ATag;
+  if LExpected.StartsWith('W/') then Delete(LExpected, 1, 2);
+  if (Length(LExpected) < 2) or (LExpected[1] <> '"')
+    or (LExpected[Length(LExpected)] <> '"') then Exit;
+
+  // If-None-Match 使用弱比较，标签内部的逗号不是分隔符。
+  LStart := 1;
+  LQuoted := False;
+  for i := 1 to Length(ACondition) + 1 do
+  begin
+    if i <= Length(ACondition) then
+    begin
+      if ACondition[i] = '"' then LQuoted := not LQuoted;
+      if LQuoted or (ACondition[i] <> ',') then Continue;
+    end;
+    LItem := Copy(ACondition, LStart, i - LStart).Trim;
+    if LItem.StartsWith('W/') then Delete(LItem, 1, 2);
+    if LItem = LExpected then Exit(True);
+    LStart := i + 1;
+  end;
+end;
+
 procedure SendOpenedHttpFile(const AResponse: ICrossHttpResponse; const AFileName: string;
   const AModified: TDateTime; AStream: TStream; const ACallback: TCrossConnectionCallback);
 var
@@ -5830,32 +5920,43 @@ var
   LRequest: ICrossHttpRequest;
   LLastModifiedStr, LETag, LRangeStr: string;
   LRangeBegin, LRangeEnd, LOffset, LCount, LFileSize: Int64;
+  LData: TBytes;
+  LStrong: Boolean;
 begin
   LStream := AStream;
   try
     if AResponse.ContentType = '' then
       AResponse.ContentType := TCrossHttpUtils.GetFileMIMEType(AFileName);
     LRequest := AResponse.Request;
-    if (LRequest.IfModifiedSince > 0) and (LRequest.IfModifiedSince >= (AModified - (1 / SecsPerDay))) then
-    begin
-      FreeAndNil(LStream);
-      AResponse.SendStatus(304, '', ACallback);
-      Exit;
-    end;
-    LLastModifiedStr := TCrossHttpUtils.RFC1123_DateToStr(AModified);
-    LETag := '"' + TUtils.BytesToHex(THashMD5.GetHashBytes(ExtractFileName(AFileName) + LLastModifiedStr)) + '"';
-    if LRequest.IfNoneMatch = LETag then
-    begin
-      FreeAndNil(LStream);
-      AResponse.SendStatus(304, '', ACallback);
-      Exit;
-    end;
     LFileSize := LStream.Size;
-
-    // 在响应头中加入文件时间戳
-    // 浏览器会根据该时间戳决定是否从本地缓存中直接加载数据
+    LETag := AResponse.Header[HEADER_ETAG].Trim;
+    // 秒级时间和文件名不足以标识内容。小文件只读取一次，标签和正文共用快照。
+    // 大文件沿用业务提供的版本；没有可靠版本时不为校验而扫描整个文件。
+    if (LETag = '') and (LFileSize >= 0) and (LFileSize <= 64 * 1024) then
+    begin
+      SetLength(LData, LFileSize);
+      if LFileSize > 0 then
+      begin
+        LStream.Position := 0;
+        LStream.ReadBuffer(LData[0], LFileSize);
+      end;
+      FreeAndNil(LStream);
+      LStream := TBytesStream.Create(LData);
+      LETag := '"' + THashSHA256.GetHashString(LData) + '"';
+      AResponse.Header[HEADER_ETAG] := LETag;
+    end;
+    LStrong := (Length(LETag) >= 2) and (LETag[1] = '"')
+      and (LETag[Length(LETag)] = '"');
+    LLastModifiedStr := TCrossHttpUtils.RFC1123_DateToStr(AModified);
     AResponse.Header[HEADER_LAST_MODIFIED] := LLastModifiedStr;
-    AResponse.Header[HEADER_ETAG] := LETag;
+    // 优先使用版本条件，单独的秒级 If-Modified-Since 无法排除同秒替换。
+    if (SameText(LRequest.Method, THttpMethod.GET) or SameText(LRequest.Method, THttpMethod.HEAD))
+      and FileTagMatches(LRequest.IfNoneMatch, LETag) then
+    begin
+      FreeAndNil(LStream);
+      AResponse.SendStatus(304, '', ACallback);
+      Exit;
+    end;
 
     // 告诉浏览器支持分块传输
     AResponse.Header[HEADER_ACCEPT_RANGES] := 'bytes';
@@ -5865,7 +5966,7 @@ begin
     // If-Range 不匹配时, RFC 7233 §3.2 要求回退为完整 200 响应.
     LRangeStr := LRequest.Range;
     if (LRangeStr <> '')
-      and ((LRequest.IfRange = '') or (LRequest.IfRange = LETag)) then
+      and ((LRequest.IfRange = '') or (LStrong and (LRequest.IfRange = LETag))) then
     begin
       if not TCrossHttpUtils.ParseSingleByteRange(LRangeStr, LFileSize, LRangeBegin, LRangeEnd) then
       begin
@@ -6027,12 +6128,43 @@ begin
   Result := False;
 end;
 
+// 普通流读取 Size 也可能内部 Seek。单独保护同一连接的流操作，
+// 不和解析、响应接纳或关闭共享锁，定位推迟到本次响应真正开始读时。
+function TCrossHttpResponse._StreamSize(const AStream: TStream): Int64;
+begin
+  FStreamLock.Enter;
+  try
+    Result := AStream.Size;
+  finally
+    FStreamLock.Leave;
+  end;
+end;
+
+function TCrossHttpResponse._ReadStream(const AStream: TStream; var AOffset: Int64;
+  ABuffer: Pointer; const ACount: Integer): Integer;
+begin
+  FStreamLock.Enter;
+  try
+    if AOffset >= 0 then
+    begin
+      AStream.Position := AOffset;
+      AOffset := -1;
+    end;
+    Result := AStream.Read(ABuffer^, ACount);
+  finally
+    FStreamLock.Leave;
+  end;
+end;
+
 function TCrossHttpResponse._GetMemoryStreamPointer(const AStream: TStream;
   const AOffset, ACount: Int64; out P: PByte; out LSize: Int64): Boolean;
 begin
   if (AStream is TCustomMemoryStream) then
   begin
-    P := PByte(TCustomMemoryStream(AStream).Memory) + AOffset;
+    if ACount <= 0 then
+      P := nil
+    else
+      P := PByte(TCustomMemoryStream(AStream).Memory) + AOffset;
     LSize := ACount;
     Exit(True);
   end;
@@ -6069,6 +6201,7 @@ var
 begin
   if (GetContentType = '') then
     SetContentType(TMediaType.APPLICATION_OCTET_STREAM);
+  FFinalBlock := not _HasBody or (not AChunked and (ABodySize = 0));
   FKeepAlive := FRequest.KeepAlive and (FStatusCode < 400)
     and not FHeader.ContainsToken(HEADER_CONNECTION, 'close');
   if not FKeepAlive then
@@ -6286,6 +6419,7 @@ begin
       end else
       begin
         LSize := 0;
+        FFinalBlock := True;
         P := nil;
       end;
     end,
@@ -6353,7 +6487,7 @@ begin
 
   LOffset := AOffset;
   LCount := ACount;
-  TCrossHttpUtils.AdjustOffsetCount(ABody.Size, LOffset, LCount);
+  TCrossHttpUtils.AdjustOffsetCount(_StreamSize(ABody), LOffset, LCount);
 
   if not _HasBody then
   begin
@@ -6363,12 +6497,11 @@ begin
 
   if _GetMemoryStreamPointer(ABody, LOffset, LCount, LP, LSize) then
   begin
-    SendNoCompress(LP^, LSize, ACallback);
+    SendNoCompress(Pointer(LP), LSize, ACallback);
     Exit;
   end;
 
   LBody := ABody;
-  LBody.Position := LOffset;
 
   SetLength(LBuffer, SND_BUF_SIZE);
 
@@ -6389,7 +6522,7 @@ begin
       if (LCount <= 0) then Exit(False);
 
       AData^ := @LBuffer[0];
-      ACount^ := LBody.Read(LBuffer[0], Min(LCount, SND_BUF_SIZE));
+      ACount^ := _ReadStream(LBody, LOffset, @LBuffer[0], Min(LCount, SND_BUF_SIZE));
       if (ACount^ <= 0) or (ACount^ > Min(LCount, SND_BUF_SIZE)) then
         raise EReadError.Create('HTTP 正文流未返回声明长度的数据');
 
@@ -6397,6 +6530,7 @@ begin
 
       if Result then
         Dec(LCount, ACount^);
+      FFinalBlock := LCount = 0;
     end,
     // CALLBACK
     procedure(const AConnection: ICrossConnection; const ASuccess: Boolean)
@@ -6501,7 +6635,7 @@ begin
     Exit;
   end;
 
-  SendNoCompress(
+  _SendChunks(
     // CHUNK
     function(const AData: PPointer; const ACount: PNativeInt): Boolean
     var
@@ -6574,7 +6708,7 @@ begin
 
       if Assigned(ACallback) then
         ACallback(AConnection, ASuccess);
-    end);
+    end, True);
 end;
 
 procedure TCrossHttpResponse.SendZCompress(const ABody: Pointer;
@@ -6675,16 +6809,15 @@ begin
 
   LOffset := AOffset;
   LCount := ACount;
-  TCrossHttpUtils.AdjustOffsetCount(ABody.Size, LOffset, LCount);
+  TCrossHttpUtils.AdjustOffsetCount(_StreamSize(ABody), LOffset, LCount);
 
   if _GetMemoryStreamPointer(ABody, LOffset, LCount, LP, LSize) then
   begin
-    SendZCompress(LP^, LSize, ACompressType, ACallback);
+    SendZCompress(Pointer(LP), LSize, ACompressType, ACallback);
     Exit;
   end;
 
   LBody := ABody;
-  LBody.Position := LOffset;
 
   SetLength(LBuffer, SND_BUF_SIZE);
 
@@ -6694,7 +6827,7 @@ begin
     begin
       if (LCount <= 0) then Exit(False);
 
-      ACount^ := LBody.Read(LBuffer[0], Min(LCount, SND_BUF_SIZE));
+      ACount^ := _ReadStream(LBody, LOffset, @LBuffer[0], Min(LCount, SND_BUF_SIZE));
       AData^ := @LBuffer[0];
       if (ACount^ <= 0) or (ACount^ > Min(LCount, SND_BUF_SIZE)) then
         raise EReadError.Create('HTTP 压缩正文流提前结束');
