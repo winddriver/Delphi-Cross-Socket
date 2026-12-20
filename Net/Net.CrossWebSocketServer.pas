@@ -270,6 +270,8 @@ type
     TWsFrameParseState = (wsHeader, wsBody, wsDone);
   private
     FIsWebSocket: Boolean;
+    // 升级切换解析器早于 101 写完，只有实际发布打开事件后才通知关闭。
+    FEventState: Integer;
     FWsParser: TCrossWebSocketParser;
     FWsSender: TCrossWebSocketSender;
     FHandshakeLimit, FHandshakeCount: Integer;
@@ -360,6 +362,7 @@ type
   }
   TCrossWebSocketServer = class(TCrossHttpServer, ICrossWebSocketServer)
   private
+    FAllowUnmaskedFrames: Boolean;
     FOnOpenEvents: TList<TWsServerOnOpen>;
     FOnOpenEventsLock: ILock;
 
@@ -398,7 +401,9 @@ type
     function PrepareWebSocketUpgrade(const AConnection: ICrossWebSocketConnection;
       const ARequest: ICrossHttpRequest; const AResponse: ICrossHttpResponse): Boolean; virtual;
   public
-    constructor Create(const AIoThreads: Integer; const ASsl: Boolean); override;
+    constructor Create(const AIoThreads: Integer; const ASsl: Boolean); overload; override;
+    constructor Create(const AIoThreads: Integer; const ASsl: Boolean;
+      const AAllowUnmaskedFrames: Boolean); reintroduce; overload;
     destructor Destroy; override;
 
     function OnOpen(const ACallback: TWsServerOnOpen): ICrossWebSocketServer;
@@ -407,9 +412,19 @@ type
 
     function OnPing(const ACallback: TWsServerOnPing): ICrossWebSocketServer;
     function OnPong(const ACallback: TWsServerOnPong): ICrossWebSocketServer;
+
+    // 默认 True，兼容无 mask 的业务认证消息及其他帧；False 恢复严格校验。
+    // 启动前设置，连接创建时复制配置，不影响已有连接。
+    property AllowUnmaskedFrames: Boolean read FAllowUnmaskedFrames write FAllowUnmaskedFrames;
   end;
 
 implementation
+
+const
+  WS_EVENTS_PENDING = 0;
+  WS_EVENTS_OPENING = 1;
+  WS_EVENTS_OPEN = 2;
+  WS_EVENTS_CLOSED = 3;
 
 { TCrossWebSocketConnection }
 
@@ -457,7 +472,7 @@ begin
     procedure
     begin
       FWsSender.FailProtocol(FWsParser.ErrorCode);
-    end);
+    end, (AOwner as TCrossWebSocketServer).AllowUnmaskedFrames);
   FWsParser.Role := wprServer;
   FWsParser.AllowedRsvBits := 0;
   FWsParser.CheckTextUtf8 := True;
@@ -489,7 +504,11 @@ end;
 function TCrossWebSocketConnection.HandshakeReady: Boolean;
 begin
   _LockRecv;
-  try Result := FHandshakeReady and not IsClosed; finally _UnlockRecv; end;
+  try
+    Result := FHandshakeReady and (ConnectStatus = csConnected) and not FWsSender.IsClosing;
+  finally
+    _UnlockRecv;
+  end;
 end;
 
 procedure TCrossWebSocketConnection._ClearHandshake;
@@ -537,10 +556,10 @@ var Data: TBytes; P: Pointer; N: Integer;
 begin
   _LockRecv;
   try
-    if IsClosed or FWsSender.IsClosing then
+    // OnOpen 可调用 WsClose，此时还要继续解析对端的关闭回帧。
+    if ConnectStatus <> csConnected then
     begin
       _ClearHandshake;
-      Close;
       Exit;
     end;
     FHandshakeReady := True;
@@ -563,7 +582,18 @@ end;
 
 procedure TCrossWebSocketConnection.InternalClose;
 begin
-  try _ClearHandshake; finally inherited; end;
+  // WS 关闭期限不能被正在执行的接收回调卡住。活动接收仍持有连接，
+  // 正在排空的缓冲由 CompleteHandshake 收尾，不能从其他线程直接释放。
+  if not FIsWebSocket then
+    _ClearHandshake
+  else
+  if _TryLockRecv then
+  try
+    _ClearHandshake;
+  finally
+    _UnlockRecv;
+  end;
+  inherited;
 end;
 
 procedure TCrossWebSocketConnection.ParseRecvData(var ABuf: Pointer;
@@ -637,22 +667,10 @@ end;
 procedure TCrossWebSocketConnection.WsSend(const AData: TStream;
   const AOffset, ACount: Int64; const ACallback: TWsServerCallback);
 var
-  LOffset, LCount: Int64;
   LConnection: ICrossWebSocketConnection;
 begin
-  LOffset := AOffset;
-  LCount := ACount;
-  TCrossHttpUtils.AdjustOffsetCount(AData.Size, LOffset, LCount);
-
-  if (AData is TCustomMemoryStream) then
-  begin
-    WsSend(Pointer(IntPtr(TCustomMemoryStream(AData).Memory) + LOffset)^, LCount, ACallback);
-    Exit;
-  end;
-
-  AData.Position := LOffset;
   LConnection := Self;
-  FWsSender.SendStream(AData, LCount,
+  FWsSender.SendStreamRange(AData, AOffset, ACount,
     procedure(const ASuccess: Boolean)
     begin
       if Assigned(ACallback) then ACallback(LConnection, ASuccess);
@@ -705,15 +723,11 @@ var
   LConnection: ICrossConnection;
 begin
   LConnection := Self;
-  _LockRecv;
+  FWsSender.CheckTimeout;
+  if not _TryLockRecv then Exit;
   try
     _StopParserIfDisconnected;
-    try
-      FWsParser.CheckTimeout;
-    finally
-      FWsSender.CheckTimeout;
-      _StopParserIfDisconnected;
-    end;
+    FWsParser.CheckTimeout;
   finally
     _UnlockRecv;
   end;
@@ -791,6 +805,7 @@ end;
 constructor TCrossWebSocketServer.Create(const AIoThreads: Integer; const ASsl: Boolean);
 begin
   inherited Create(AIoThreads, ASsl);
+  FAllowUnmaskedFrames := True;
 
   FOnOpenEvents := TList<TWsServerOnOpen>.Create;
   FOnOpenEventsLock := TLock.Create;
@@ -806,6 +821,13 @@ begin
 
   FOnPongEvents := TList<TWsServerOnPong>.Create;
   FOnPongEventsLock := TLock.Create;
+end;
+
+constructor TCrossWebSocketServer.Create(const AIoThreads: Integer; const ASsl: Boolean;
+  const AAllowUnmaskedFrames: Boolean);
+begin
+  Create(AIoThreads, ASsl);
+  FAllowUnmaskedFrames := AAllowUnmaskedFrames;
 end;
 
 destructor TCrossWebSocketServer.Destroy;
@@ -827,7 +849,10 @@ var
 begin
   LConnection := AConnection as ICrossWebSocketConnection;
   try
-    if LConnection.IsWebSocket then _OnClose(LConnection);
+    // OnOpen 正在发布时，由发布者在监听器返回后补发关闭，不持锁等待业务代码。
+    if AtomicExchange((LConnection as TCrossWebSocketConnection).FEventState,
+      WS_EVENTS_CLOSED) = WS_EVENTS_OPEN then
+      _OnClose(LConnection);
   finally
     inherited LogicDisconnected(AConnection);
   end;
@@ -910,7 +935,11 @@ begin
 
   for LOnCloseEvent in LOnCloseEvents do
     if Assigned(LOnCloseEvent) then
+    try
       LOnCloseEvent(AConnection);
+    except
+      on E: Exception do _LogException('WebSocket server OnClose', E);
+    end;
 end;
 
 procedure TCrossWebSocketServer._OnMessage(
@@ -928,8 +957,12 @@ begin
   end;
 
   for LOnMessageEvent in LOnMessageEvents do
+  begin
+    if (AConnection.ConnectStatus <> csConnected)
+      or (AConnection as TCrossWebSocketConnection).FWsSender.IsClosing then Break;
     if Assigned(LOnMessageEvent) then
       LOnMessageEvent(AConnection, ARequestType, ARequestData);
+  end;
 end;
 
 procedure TCrossWebSocketServer._OnOpen(
@@ -937,6 +970,7 @@ procedure TCrossWebSocketServer._OnOpen(
 var
   LOnOpenEvents: TArray<TWsServerOnOpen>;
   LOnOpenEvent: TWsServerOnOpen;
+  LConnection: TCrossWebSocketConnection;
 begin
   FOnOpenEventsLock.Enter;
   try
@@ -945,9 +979,20 @@ begin
     FOnOpenEventsLock.Leave;
   end;
 
-  for LOnOpenEvent in LOnOpenEvents do
-    if Assigned(LOnOpenEvent) then
-      LOnOpenEvent(AConnection);
+  LConnection := AConnection as TCrossWebSocketConnection;
+  if AtomicCmpExchange(LConnection.FEventState, WS_EVENTS_OPENING,
+    WS_EVENTS_PENDING) <> WS_EVENTS_PENDING then Exit;
+  try
+    for LOnOpenEvent in LOnOpenEvents do
+    begin
+      if (AConnection.ConnectStatus <> csConnected) or LConnection.FWsSender.IsClosing then Break;
+      if Assigned(LOnOpenEvent) then LOnOpenEvent(AConnection);
+    end;
+  finally
+    if AtomicCmpExchange(LConnection.FEventState, WS_EVENTS_OPEN,
+      WS_EVENTS_OPENING) = WS_EVENTS_CLOSED then
+      _OnClose(AConnection);
+  end;
 end;
 
 procedure TCrossWebSocketServer._OnPing(

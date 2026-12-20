@@ -35,6 +35,23 @@ Delphi `.dpr` 与 FPC `.lpr` 共用测试代码；FPC 使用已保存的 `.lpi`�
 - 真实 SSL 挂起队列的关闭清理：断连通知异常、首个完成回调异常、全部条目结算、引用计数回落及关闭后禁止入队。此项不需要加载 OpenSSL DLL，不冒充真实 TLS 握手。
 - Python 标准库通过真实回环 TCP 检查 8 个服务端、3 个客户端场景，包括严格 mask/UTF-8、控制帧穿插、大小上限和双方主动关闭。
 
+## 无 mask 帧兼容（2026-12-03）
+
+`TCrossWebSocketServer.AllowUnmaskedFrames` 默认 `True`，允许客户端的无 mask 帧进入正常处理流程，包括业务认证消息、分片和控制帧。库不识别业务认证内容，兼容范围不限于认证消息。属性应在启动前设置，连接创建时复制配置，已有连接不受后续属性修改影响。
+
+```pascal
+// 保留原构造方式，默认开启兼容。
+Server := TCrossWebSocketServer.Create(2, False);
+// 或通过第三个参数关闭兼容。
+Server := TCrossWebSocketServer.Create(2, False, False);
+// 使用具体类变量时，也可在启动前设置属性。
+Server.AllowUnmaskedFrames := False;
+```
+
+上面两种构造方式二选一。`Server` 若声明为 `ICrossWebSocketServer`，可直接使用三参数构造器；属性定义在具体类上。独立解析器同样提供 `AllowUnmaskedFrames` 属性及默认 `True` 的第四个构造参数 `AAllowUnmaskedFrames`，仅 `wprServer` 角色使用该开关。`False` 时无 mask 的客户端帧仍以 1002 失败；客户端接收方向和其他协议校验不变。公共类声明有变化，使用方应重新编译。
+
+本次按本目录既有入口执行 `python -B run_tests.py win64 win32 fpc64`：Delphi Win64、Win32 和 FPC Win64 均通过。每目标包含 61 项原组件回归、14 项新增兼容场景、11,056 组合法帧切分矩阵、发送和关闭生命周期检查，以及 16 个真实 TCP 场景。TCP 覆盖默认无 mask 认证首帧与握手合并、无 mask 分片/Ping/Close、两种配置方式关闭兼容、严格客户端和无效 UTF-8。未验证 Linux、macOS、移动端或生产客户端。
+
 ## 性能对照
 
 ```powershell

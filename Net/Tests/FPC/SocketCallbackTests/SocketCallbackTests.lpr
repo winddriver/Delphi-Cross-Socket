@@ -12,6 +12,28 @@ uses
 type
   TTestSocket = class;
 
+  // 只记录提交的指针与长度，旧版错误传入的越界范围不会被解引用或发送。
+  TInputConnection = class(TCrossConnectionBase)
+    Submissions, LastCount: Integer;
+    LastBuffer: Pointer;
+    Hold: Boolean;
+    Pending: TCrossConnectionCallback;
+    procedure DirectSend(const ABuffer: Pointer; const ACount: Integer;
+      const ACallback: TCrossConnectionCallback); override;
+    procedure Complete;
+  end;
+
+  TReadFailureStream = class(TMemoryStream)
+    GoodReads: Integer;
+    FailRead: Boolean;
+    function Read(var Buffer; Count: Longint): Longint; override;
+  end;
+
+  TFinishMarker = class(TInterfacedObject)
+    class var Destroyed: Integer;
+    destructor Destroy; override;
+  end;
+
   TSendProbe = class(TThread)
   private
     FOwner: TTestSocket;
@@ -204,6 +226,7 @@ begin
   end;
   Print('CONNECTED ' + AConnection.Tag);
   inherited;
+  if FMode = 'welcome' then AConnection.SendBytes(TBytes.Create(87));
   if (FMode = 'accept') and (AConnection.Tag = '0') then
     raise Exception.Create('test connected callback');
 end;
@@ -262,6 +285,19 @@ begin
       end;
     'S':
       begin
+        if FMode = 'half-close-chain' then
+        begin
+          Check(TSocketAPI.SetSndBuf(AConnection.Socket, 4096) = 0, 'cannot set send buffer');
+          SetLength(LBytes, 256 * 1024);
+          FillChar(LBytes[0], Length(LBytes), Ord('A'));
+          AConnection.SendBytes(LBytes,
+            procedure(const C: ICrossConnection; const Ok: Boolean)
+            begin
+              if Ok then C.SendBytes(TBytes.Create(90))
+              else Print('HALF_CLOSE_CANCELLED');
+            end);
+          Exit;
+        end;
         if (FMode = 'cancel-sends') or (FMode = 'cancel-error') then
         begin
           // Darwin 不接受零大小发送缓冲区；小缓冲区仍能令大块发送挂起。
@@ -659,6 +695,145 @@ begin
   Print('PASS callback-race rounds=100');
 end;
 
+procedure TInputConnection.DirectSend(const ABuffer: Pointer; const ACount: Integer;
+  const ACallback: TCrossConnectionCallback);
+begin
+  Inc(Submissions);
+  LastBuffer := ABuffer;
+  LastCount := ACount;
+  if Hold then Pending := ACallback
+  else if Assigned(ACallback) then ACallback(Self, True);
+end;
+
+procedure TInputConnection.Complete;
+var
+  Callback: TCrossConnectionCallback;
+begin
+  Callback := Pending;
+  Pending := nil;
+  Check(Assigned(Callback), 'missing pending stream send');
+  Callback(Self, True);
+end;
+
+procedure SendSlices;
+var
+  Socket: TTestSocket;
+  Owner: ICrossSocket;
+  Probe: TInputConnection;
+  Connection: ICrossConnection;
+  Bytes: TBytes;
+
+  procedure Slice(const AData: TBytes; const AOffset, ACount: Integer; const AValid: Boolean);
+  var
+    Before, Calls: Integer;
+  begin
+    Before := Probe.Submissions;
+    Calls := 0;
+    Connection.SendBytes(AData, AOffset, ACount,
+      procedure(const C: ICrossConnection; const Ok: Boolean)
+      begin
+        Inc(Calls);
+        Check(Ok = AValid, 'slice completion result differs');
+      end);
+    Check((Calls = 1) and (Probe.Submissions = Before + Ord(AValid)), 'slice submission or callback count differs');
+    if AValid and (ACount > 0) then
+      Check((Probe.LastBuffer = @AData[AOffset]) and (Probe.LastCount = ACount), 'valid slice changed');
+  end;
+
+begin
+  Socket := TTestSocket.Create('send-slices');
+  Owner := Socket;
+  Probe := TInputConnection.Create(Socket, TSocketAPI.NewTcp, ctAccept, '', nil);
+  Connection := Probe;
+  Bytes := TBytes.Create(11, 22, 33);
+  Slice(Bytes, 1, 2, True);
+  Slice(Bytes, 2, 2, False);
+  Slice(Bytes, -1, 1, False);
+  Slice(Bytes, 0, -1, False);
+  Slice(Bytes, 4, 0, False);
+  Slice(Bytes, High(Integer), High(Integer), False);
+  Slice(Bytes, 3, 0, True);
+  Slice(nil, 0, 0, True);
+  Connection.Close;
+  Connection := nil;
+  Socket.Stop;
+  Owner := nil;
+  Print('PASS send-slices');
+end;
+
+function TReadFailureStream.Read(var Buffer; Count: Longint): Longint;
+begin
+  if GoodReads > 0 then
+  begin
+    Dec(GoodReads);
+    PByte(@Buffer)^ := 11;
+    Exit(1);
+  end;
+  if FailRead then raise EReadError.Create('injected source read failure');
+  Result := 0;
+end;
+
+destructor TFinishMarker.Destroy;
+begin
+  Inc(Destroyed);
+  inherited;
+end;
+
+procedure StartStream(const C: ICrossConnection; const Source: TStream; const AExpected: Boolean;
+  const ACalls: PInteger);
+var
+  Marker: IInterface;
+begin
+  Marker := TFinishMarker.Create;
+  C.SendStream(Source,
+    procedure(const Completed: ICrossConnection; const Ok: Boolean)
+    begin
+      Check((Marker <> nil) and (Ok = AExpected), Format('stream completion result differs: marker=%d actual=%d expected=%d',
+        [Ord(Marker <> nil), Ord(Ok), Ord(AExpected)]));
+      Inc(ACalls^);
+    end);
+end;
+
+procedure StreamReads;
+var
+  Socket: TTestSocket;
+  Owner: ICrossSocket;
+  Probe: TInputConnection;
+  Connection: ICrossConnection;
+  Source: TReadFailureStream;
+  I, Calls: Integer;
+begin
+  Socket := TTestSocket.Create('stream-reads');
+  Owner := Socket;
+  for I := 0 to 2 do
+  begin
+    Probe := TInputConnection.Create(Socket, TSocketAPI.NewTcp, ctAccept, '', nil);
+    Connection := Probe;
+    Probe.Hold := True;
+    Source := TReadFailureStream.Create;
+    try
+      Source.GoodReads := Ord(I > 0);
+      Source.FailRead := I < 2;
+      Calls := 0;
+      StartStream(Connection, Source, I = 2, @Calls);
+      if I > 0 then
+      begin
+        Check((Calls = 0) and (Probe.Submissions = 1), 'unexpected early completion');
+        Probe.Complete;
+      end;
+      Check((Calls = 1) and (Connection.IsClosed = Source.FailRead), 'stream end not settled');
+      Check(TFinishMarker.Destroyed = I + 1, 'stream callback retained after completion');
+      Connection.Close;
+      Connection := nil;
+    finally
+      Source.Free;
+    end;
+  end;
+  Socket.Stop;
+  Owner := nil;
+  Print('PASS stream-reads');
+end;
+
 procedure ClosedConnection(const ASend: Boolean);
 var
   LSocket: TTestSocket;
@@ -858,7 +1033,11 @@ end;
 
 begin
   try
-    if ParamStr(1) = 'early-failure' then
+    if ParamStr(1) = 'send-slices' then
+      SendSlices
+    else if ParamStr(1) = 'stream-reads' then
+      StreamReads
+    else if ParamStr(1) = 'early-failure' then
       EarlyFailure(StrToInt(ParamStr(2)))
     else if ParamStr(1) = 'connect-race' then
       CallbackRace(False)

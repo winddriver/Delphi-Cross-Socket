@@ -719,7 +719,7 @@ begin
       if (LRcvd = 0) then
       begin
         _Log('Recv=0(Close), %s', [LConnection.DebugInfo]);
-        LConnection.Close;
+        LKqConnection._CloseAfterEOF;
         Exit;
       end;
 

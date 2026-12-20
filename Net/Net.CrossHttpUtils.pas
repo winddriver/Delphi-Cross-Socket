@@ -1290,6 +1290,9 @@ type
       const APreserveEncoded: Boolean = False): string; static;
     class function UrlDecode(const S: string): string; static;
 
+    // AQuery 是已经编码、没有前导问号的查询串。
+    class function AppendQuery(const AUrl, AQuery: string): string; static;
+
     // Delphi 12+ 编译器将NativeInt与Integer(目标32位)和Int64(目标64位)等同
     {$IF DEFINED(DELPHI) AND (CompilerVersion < 36)}
     class procedure AdjustOffsetCount(const ABodySize: NativeInt; var AOffset, ACount: NativeInt); overload; static;
@@ -1554,89 +1557,77 @@ end;
 class procedure TCrossHttpUtils.AdjustOffsetCount(const ABodySize: NativeInt;
   var AOffset, ACount: NativeInt);
 begin
-  {$region '修正 AOffset'}
-  // 偏移为正数, 从头部开始计算偏移
-  if (AOffset >= 0) then
+  if ABodySize <= 0 then
   begin
-    AOffset := AOffset;
-    if (AOffset >= ABodySize) then
-      AOffset := ABodySize - 1;
-  end else
-  // 偏移为负数, 从尾部开始计算偏移
+    AOffset := 0;
+    ACount := 0;
+    Exit;
+  end;
+  if AOffset < 0 then
   begin
     AOffset := ABodySize + AOffset;
-    if (AOffset < 0) then
-      AOffset := 0;
-  end;
-  {$endregion}
-
-  {$region '修正 ACount'}
-  // ACount<=0表示需要处理所有数据
-  if (ACount <= 0) then
-    ACount := ABodySize;
-
-  if (ABodySize - AOffset < ACount) then
-    ACount := ABodySize - AOffset;
-  {$endregion}
+    if AOffset < 0 then AOffset := 0;
+  end else
+  if AOffset > ABodySize then AOffset := ABodySize;
+  if (ACount <= 0) or (ACount > ABodySize - AOffset) then ACount := ABodySize - AOffset;
 end;
 {$ENDIF}
 
 class procedure TCrossHttpUtils.AdjustOffsetCount(const ABodySize: Integer;
   var AOffset, ACount: Integer);
 begin
-  {$region '修正 AOffset'}
-  // 偏移为正数, 从头部开始计算偏移
-  if (AOffset >= 0) then
+  if ABodySize <= 0 then
   begin
-    AOffset := AOffset;
-    if (AOffset >= ABodySize) then
-      AOffset := ABodySize - 1;
-  end else
-  // 偏移为负数, 从尾部开始计算偏移
+    AOffset := 0;
+    ACount := 0;
+    Exit;
+  end;
+  if AOffset < 0 then
   begin
     AOffset := ABodySize + AOffset;
-    if (AOffset < 0) then
-      AOffset := 0;
-  end;
-  {$endregion}
-
-  {$region '修正 ACount'}
-  // ACount<=0表示需要处理所有数据
-  if (ACount <= 0) then
-    ACount := ABodySize;
-
-  if (ABodySize - AOffset < ACount) then
-    ACount := ABodySize - AOffset;
-  {$endregion}
+    if AOffset < 0 then AOffset := 0;
+  end else
+  if AOffset > ABodySize then AOffset := ABodySize;
+  if (ACount <= 0) or (ACount > ABodySize - AOffset) then ACount := ABodySize - AOffset;
 end;
 
 class procedure TCrossHttpUtils.AdjustOffsetCount(const ABodySize: Int64;
   var AOffset, ACount: Int64);
 begin
-  {$region '修正 AOffset'}
-  // 偏移为正数, 从头部开始计算偏移
-  if (AOffset >= 0) then
+  if ABodySize <= 0 then
   begin
-    AOffset := AOffset;
-    if (AOffset >= ABodySize) then
-      AOffset := ABodySize - 1;
-  end else
-  // 偏移为负数, 从尾部开始计算偏移
+    AOffset := 0;
+    ACount := 0;
+    Exit;
+  end;
+  if AOffset < 0 then
   begin
     AOffset := ABodySize + AOffset;
-    if (AOffset < 0) then
-      AOffset := 0;
+    if AOffset < 0 then AOffset := 0;
+  end else
+  if AOffset > ABodySize then AOffset := ABodySize;
+  if (ACount <= 0) or (ACount > ABodySize - AOffset) then ACount := ABodySize - AOffset;
+end;
+
+class function TCrossHttpUtils.AppendQuery(const AUrl, AQuery: string): string;
+var
+  LFragment: string;
+  i: Integer;
+begin
+  Result := AUrl;
+  if AQuery = '' then Exit;
+  i := Pos('#', Result);
+  if i > 0 then
+  begin
+    LFragment := Copy(Result, i, MaxInt);
+    SetLength(Result, i - 1);
   end;
-  {$endregion}
-
-  {$region '修正 ACount'}
-  // ACount<=0表示需要处理所有数据
-  if (ACount <= 0) then
-    ACount := ABodySize;
-
-  if (ABodySize - AOffset < ACount) then
-    ACount := ABodySize - AOffset;
-  {$endregion}
+  if Pos('?', Result) = 0 then
+    Result := Result + '?'
+  else
+  if not (Result.EndsWith('?') or Result.EndsWith('&')) then
+    Result := Result + '&';
+  Result := Result + AQuery + LFragment;
 end;
 
 class function TCrossHttpUtils.CombinePath(const APath1,

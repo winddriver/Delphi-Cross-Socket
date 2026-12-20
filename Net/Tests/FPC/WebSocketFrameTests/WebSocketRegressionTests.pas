@@ -19,7 +19,7 @@ type
     Parser: TCrossWebSocketParser;
     Events: TEvents;
     Failed: Integer;
-    constructor Create;
+    constructor Create(const AAllowUnmaskedFrames: Boolean = True);
     destructor Destroy; override;
     procedure Add(const ACode: Byte; const AData: TBytes);
   end;
@@ -27,14 +27,14 @@ function TTextParser.IsValidOpCode(const AOpCode: Byte): Boolean;
 begin Result := AOpCode in [1,8,9,10]; end;
 function TThrowCloseParser.IsValidCloseCode(const ACode: Word): Boolean;
 begin raise Exception.Create('校验钩子异常'); end;
-constructor TCapture.Create;
+constructor TCapture.Create(const AAllowUnmaskedFrames: Boolean);
 begin
-  inherited;
+  inherited Create;
   Parser := TCrossWebSocketParser.Create(
     procedure(const ACode: Byte; const AData: TBytes) begin Add(ACode,AData); end,
     procedure(const AType: TWsMessageType; const AData: TBytes)
     begin if AType=wtText then Add(1,AData) else Add(2,AData); end,
-    procedure begin Inc(Failed); end);
+    procedure begin Inc(Failed); end, AAllowUnmaskedFrames);
 end;
 destructor TCapture.Destroy;
 begin Parser.Free; inherited; end;
@@ -69,6 +69,66 @@ begin
   Result:=Copy(A,0,Length(A));SetLength(Result,Length(A)+Length(B));
   if Length(B)>0 then Move(B[0],Result[Length(A)],Length(B));
 end;
+procedure TestUnmaskedFrames;
+var
+  LCapture: TCapture;
+  LWire, LAuth: TBytes;
+  LMode, LMask, LChunk: Integer;
+begin
+  LAuth := TEncoding.UTF8.GetBytes('{"auth":"test-token"}');
+  for LMode := 0 to 2 do
+    for LMask := 0 to 1 do
+      for LChunk := 1 to 2 do
+      begin
+        LCapture := TCapture.Create(LMode <> 1);
+        try
+          LCapture.Parser.Role := wprServer;
+          LCapture.Parser.AllowedRsvBits := 0;
+          LCapture.Parser.CheckTextUtf8 := True;
+          if LMode = 2 then LCapture.Parser.AllowUnmaskedFrames := False;
+          LWire := Frame(WS_OP_TEXT, True, LMask = 1, LAuth);
+          Feed(LCapture.Parser, LWire, LChunk * Length(LWire) div 2);
+          if (LMode <> 0) and (LMask = 0) then
+            AssertTrue((LCapture.Failed = 1) and (LCapture.Parser.ErrorCode = 1002)
+              and (Length(LCapture.Events) = 0), '严格模式拒绝无 mask 认证消息')
+          else
+            AssertTrue((LCapture.Failed = 0) and (Length(LCapture.Events) = 1)
+              and (Hex(LCapture.Events[0].Data) = Hex(LAuth)), '认证消息载荷不符');
+        finally
+          LCapture.Free;
+        end;
+      end;
+  LCapture := TCapture.Create;
+  try
+    AssertTrue(LCapture.Parser.AllowUnmaskedFrames, '默认开启无 mask 兼容');
+    LCapture.Parser.Role := wprServer;
+    LWire := Join(Frame(WS_OP_TEXT, False, False, TBytes.Create($41)),
+      Join(Frame(WS_OP_PING, True, False, TBytes.Create($78)),
+      Join(Frame(WS_OP_CONTINUATION, True, False, TBytes.Create($42)),
+      Frame(WS_OP_CLOSE, True, False, nil))));
+    Feed(LCapture.Parser, LWire, 1);
+    AssertTrue((LCapture.Failed = 0) and (Length(LCapture.Events) = 3)
+      and (LCapture.Events[0].Code = WS_OP_PING)
+      and (Hex(LCapture.Events[1].Data) = '4142')
+      and (LCapture.Events[2].Code = WS_OP_CLOSE), '无 mask 分片及控制帧');
+  finally
+    LCapture.Free;
+  end;
+  LCapture := TCapture.Create(False);
+  try
+    LCapture.Parser.Role := wprServer;
+    LCapture.Parser.AllowUnmaskedFrames := True;
+    LCapture.Parser.CheckTextUtf8 := True;
+    Feed(LCapture.Parser, Frame(WS_OP_TEXT, True, False, LAuth), 1);
+    Feed(LCapture.Parser, Frame(WS_OP_TEXT, True, False, TBytes.Create($FF)), 1);
+    AssertTrue((Length(LCapture.Events) = 1) and (LCapture.Failed = 1)
+      and (LCapture.Parser.ErrorCode = 1007), '开启兼容仍校验 UTF-8');
+  finally
+    LCapture.Free;
+  end;
+  Writeln('Unmasked frames: 14 scenarios passed');
+end;
+
 procedure TestStrictParser;
 var C:TCapture; P:TCrossWebSocketParser; W,Saved,Before:TBytes; B:Pointer; N,I,Mask,Size,Chunk:Integer;
     Calls,Messages:Integer; Raised:Boolean;
@@ -263,6 +323,7 @@ begin
   Writeln('WebSocket regression: ',LPassed,' passed, ',LFailed,' failed');
   if LFailed<>0 then raise Exception.Create('WebSocket回归失败');
   TestStrictParser;
+  TestUnmaskedFrames;
   TestLegalMatrix;
 end;
 end.

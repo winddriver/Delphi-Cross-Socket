@@ -305,7 +305,7 @@ type
   TCrossWebSocketClientConnection = class(TCrossHttpClientConnection, ICrossWebSocketClientConnection)
   private
     FIsWebSocket: Boolean;
-    FWebSocket: TCrossWebSocket;
+    FClientState: IInterface;
 
     FWsParser: TCrossWebSocketParser;
     FWsSender: TCrossWebSocketSender;
@@ -317,6 +317,8 @@ type
     FHandshakeData: TBytes;
     FHandshakeContext: IInterface;
 
+    function _BindClient(const AState: IInterface): Boolean;
+    function _Client: IInterface;
     procedure _WebSocketRecv(var ABuf: Pointer; var ALen: Integer);
     procedure _BufferHandshake(var ABuf: Pointer; var ALen: Integer);
     procedure _ClearHandshake;
@@ -414,40 +416,55 @@ type
 
     如果校验通过, 则 websocket 连接建立完成
   }
-  TCrossWebSocket = class(TInterfacedObject, ICrossWebSocket)
+  // 连接只持有独立的事件状态。外观析构与接收回调可以并行，双方均不借用裸指针。
+  TWsClientState = class(TInterfacedObject)
   private
-    FUrl: string;
-    FMgr: TCrossWebSocketMgr;
-    FConnection: TCrossWebSocketClientConnection;
-    FOpeningConnection: ICrossWebSocketClientConnection;
+    FLock: ILock;
+    FConnection: ICrossWebSocketClientConnection;
     FOpenSerial: UInt64;
     FStatus: TWsStatus;
-    FLock: ILock;
-
-    FOnOpenRequestEvents: TList<TWsClientOnOpenRequest>;
-    FOnOpenResponseEvents: TList<TWsClientOnOpenResponse>;
-    FOnOpenEvents: TList<TWsClientOnOpen>;
+    FDispatchingOpen: Boolean;
+    FDelayedClose: TArray<TWsClientOnClose>;
     FOnMessageEvents: TList<TWsClientOnMessage>;
     FOnCloseEvents: TList<TWsClientOnClose>;
     FOnPingEvents: TList<TWsClientOnPing>;
     FOnPongEvents: TList<TWsClientOnPong>;
+    procedure _Close(const AConnection: ICrossWebSocketClientConnection; const ASerial: UInt64);
+    procedure _NotifyClose(const AEvents: TArray<TWsClientOnClose>);
+    procedure _Message(const AConnection: ICrossWebSocketClientConnection;
+      const AMessageType: TWsMessageType; const AMessageData: TBytes;
+      const AProtocolOnMessage: TWsClientOnMessage);
+    procedure _Control(const AConnection: ICrossWebSocketClientConnection; const AOpCode: Byte);
+  public
+    constructor Create;
+    destructor Destroy; override;
+  end;
+
+  TCrossWebSocket = class(TInterfacedObject, ICrossWebSocket)
+  private
+    FUrl: string;
+    FMgr: TCrossWebSocketMgr;
+    FClient: TWsClientState;
+    FState: IInterface;
+    FOnOpenRequestEvents: TList<TWsClientOnOpenRequest>;
+    FOnOpenResponseEvents: TList<TWsClientOnOpenResponse>;
+    FOnOpenEvents: TList<TWsClientOnOpen>;
+    procedure _PublishOpen(const AConnection: ICrossWebSocketClientConnection;
+      const ASerial: UInt64);
   protected
     procedure _Lock; inline;
     procedure _Unlock; inline;
 
-    procedure _OnOpenRequest(const ARequest: ICrossHttpClientRequest);
-    procedure _OnOpenResponse(const AResponse: ICrossHttpClientResponse);
-    procedure _OnOpen;
-    procedure _OnMessage(const AMessageType: TWsMessageType; const AMessageData: TBytes;
-      const AProtocolOnMessage: TWsClientOnMessage = nil);
+    procedure _OnOpenRequest(const ARequest: ICrossHttpClientRequest; const ASerial: UInt64);
+    procedure _OnOpenResponse(const AResponse: ICrossHttpClientResponse; const ASerial: UInt64);
+    function IsOpeningConnection(const AConnection: ICrossWebSocketClientConnection): Boolean;
     procedure _OnClose(const AConnection: ICrossWebSocketClientConnection = nil);
     function _IsCurrentOpen(const ASerial: UInt64): Boolean;
 
-    procedure _OnPing;
-    procedure _OnPong;
   protected
     function GetStatus: TWsStatus;
     function GetUrl: string;
+    function GetConnectedForSend: ICrossWebSocketClientConnection;
     function GetConnection: ICrossWebSocketClientConnection;
     procedure PrepareOpenRequest(const ARequest: ICrossHttpClientRequest); virtual;
     procedure ValidateOpenRequest(const ARequest: ICrossHttpClientRequest); virtual;
@@ -504,6 +521,7 @@ type
   protected
     function CreateHttpCli(const AProtocol: string): ICrossHttpClientSocket; override;
     procedure SetProxySettings(const AValue: TCrossProxySettings); override;
+    function GetTimeoutClients: TArray<ICrossHttpClientSocket>; override;
   public
     constructor Create(const AIoThreads: Integer = 2); reintroduce;
     destructor Destroy; override;
@@ -516,7 +534,51 @@ type
 
 implementation
 
+{ TWsClientState }
+
+constructor TWsClientState.Create;
+begin
+  inherited;
+  FLock := TLock.Create;
+  FOnMessageEvents := TList<TWsClientOnMessage>.Create;
+  FOnCloseEvents := TList<TWsClientOnClose>.Create;
+  FOnPingEvents := TList<TWsClientOnPing>.Create;
+  FOnPongEvents := TList<TWsClientOnPong>.Create;
+end;
+
+destructor TWsClientState.Destroy;
+begin
+  FOnMessageEvents.Free;
+  FOnCloseEvents.Free;
+  FOnPingEvents.Free;
+  FOnPongEvents.Free;
+  inherited;
+end;
+
 { TCrossWebSocketClientConnection }
+
+function TCrossWebSocketClientConnection._BindClient(const AState: IInterface): Boolean;
+begin
+  // 与断开时取状态共用一把锁。先关则拒绝发布，先绑定则断开一定能找到本轮。
+  FProtocolLock.Enter;
+  try
+    Result := (ConnectStatus = csConnected) and (FClientState = nil);
+    if Result then FClientState := AState;
+  finally
+    FProtocolLock.Leave;
+  end;
+end;
+
+function TCrossWebSocketClientConnection._Client: IInterface;
+begin
+  FProtocolLock.Enter;
+  try
+    Result := FClientState;
+  finally
+    FProtocolLock.Leave;
+  end;
+end;
+
 
 constructor TCrossWebSocketClientConnection.Create(const AOwner: TCrossSocketBase;
   const AClientSocket: TSocket; const AConnectType: TConnectType;
@@ -529,18 +591,19 @@ begin
   FWsSender := TCrossWebSocketSender.Create(Self, False);
   FWsParser := TCrossWebSocketParser.Create(
     procedure(const AOpCode: Byte; const AData: TBytes)
+    var
+      LState: IInterface;
     begin
       try
-        case AOpCode of
-          WS_OP_CLOSE: _RespondClose(AData);
-          WS_OP_PING:
-            begin
-              if FWebSocket <> nil then FWebSocket._OnPing;
-              if not (ConnectStatus in [csDisconnected, csClosed]) then
-                _RespondPong(AData);
-            end;
-          WS_OP_PONG:
-            if FWebSocket <> nil then FWebSocket._OnPong;
+        if AOpCode = WS_OP_CLOSE then
+          _RespondClose(AData)
+        else
+        if not FWsSender.IsClosing then
+        begin
+          LState := _Client;
+          if LState <> nil then (LState as TWsClientState)._Control(Self, AOpCode);
+          if (AOpCode = WS_OP_PING) and (ConnectStatus = csConnected) then
+            _RespondPong(AData);
         end;
       finally
         _StopParserIfDisconnected;
@@ -549,14 +612,14 @@ begin
     procedure(const AType: TWsMessageType; const AData: TBytes)
     var
       LProtocolOnMessage: TWsClientOnMessage;
+      LState: IInterface;
     begin
       try
+        if FWsSender.IsClosing then Exit;
+        LState := _Client;
+        if LState = nil then Exit;
         LProtocolOnMessage := _GetProtocolMessage();
-        if FWebSocket <> nil then
-          FWebSocket._OnMessage(AType, AData, LProtocolOnMessage)
-        else
-        if Assigned(LProtocolOnMessage) then
-          LProtocolOnMessage(AType, AData);
+        (LState as TWsClientState)._Message(Self, AType, AData, LProtocolOnMessage);
       finally
         _StopParserIfDisconnected;
       end;
@@ -573,13 +636,6 @@ end;
 destructor TCrossWebSocketClientConnection.Destroy;
 begin
   _CloseProtocol;
-  if (FWebSocket <> nil) then
-  begin
-    FWebSocket.FStatus := wsShutdown;
-    FWebSocket.FConnection := nil;
-    FWebSocket := nil;
-  end;
-
   FreeAndNil(FWsParser);
   FreeAndNil(FWsSender);
 
@@ -649,12 +705,17 @@ end;
 function TCrossWebSocketClientConnection.HandshakeReady: Boolean;
 begin
   _LockRecv;
-  try Result := FHandshakeReady and not IsClosed; finally _UnlockRecv; end;
+  try
+    Result := FHandshakeReady and not IsClosed and not FWsSender.IsClosing;
+  finally
+    _UnlockRecv;
+  end;
 end;
 
 procedure TCrossWebSocketClientConnection._ClearHandshake;
 begin
-  _LockRecv;
+  // 已关闭连接的接收回调可能仍在运行。此时由接收退出或连接析构释放暂存。
+  if not _TryLockRecv then Exit;
   try
     FHandshakeReady := False;
     FHandshakeData := nil;
@@ -697,12 +758,13 @@ var Data: TBytes; P: Pointer; N: Integer;
 begin
   _LockRecv;
   try
-    if IsClosed or FWsSender.IsClosing then
+    if IsClosed then
     begin
       _ClearHandshake;
-      Close;
       Exit;
     end;
+    // OnOpen 主动关闭后仍须解析对端关闭帧，业务消息由解析回调抑制。
+    FIsWebSocket := True;
     FHandshakeReady := True;
     FHandshakeDraining := True;
     try
@@ -731,7 +793,7 @@ procedure TCrossWebSocketClientConnection._CloseProtocol;
 var
   LOnMessage: TWsClientOnMessage;
   LOnClose: TWsClientOnClose;
-  LContext: IInterface;
+  LContext, LState: IInterface;
 begin
   if FProtocolLock = nil then Exit;
   FProtocolLock.Enter;
@@ -743,11 +805,14 @@ begin
     FProtocolOnClose := nil;
     LContext := FHandshakeContext;
     FHandshakeContext := nil;
+    LState := FClientState;
+    FClientState := nil;
   finally
     FProtocolLock.Leave;
   end;
   _ClearHandshake;
   LContext := nil;
+  LState := nil;
   if Assigned(LOnClose) then
     LOnClose();
 end;
@@ -822,7 +887,7 @@ end;
 procedure TCrossWebSocketClientConnection.WsSend(const AData: TWsClientChunkDataFunc;
   const ACallback: TWsClientCallback);
 begin
-  if (FWebSocket = nil) or (ConnectStatus in [csDisconnected, csClosed]) then
+  if (_Client = nil) or (ConnectStatus in [csDisconnected, csClosed]) then
   begin
     if Assigned(ACallback) then ACallback(False);
     Exit;
@@ -847,26 +912,13 @@ end;
 
 procedure TCrossWebSocketClientConnection.WsSend(const AData: TStream;
   const AOffset, ACount: Int64; const ACallback: TWsClientCallback);
-var
-  LOffset, LCount: Int64;
 begin
-  LOffset := AOffset;
-  LCount := ACount;
-  TCrossHttpUtils.AdjustOffsetCount(AData.Size, LOffset, LCount);
-
-  if (AData is TCustomMemoryStream) then
-  begin
-    WsSend((PByte(TCustomMemoryStream(AData).Memory) + LOffset)^, LCount, ACallback);
-    Exit;
-  end;
-
-  AData.Position := LOffset;
-  if (FWebSocket = nil) or (ConnectStatus in [csDisconnected, csClosed]) then
+  if (_Client = nil) or (ConnectStatus in [csDisconnected, csClosed]) then
   begin
     if Assigned(ACallback) then ACallback(False);
     Exit;
   end;
-  FWsSender.SendStream(AData, LCount,
+  FWsSender.SendStreamRange(AData, AOffset, ACount,
     procedure(const ASuccess: Boolean)
     begin
       if Assigned(ACallback) then ACallback(ASuccess);
@@ -913,15 +965,12 @@ var
   LConnection: ICrossConnection;
 begin
   LConnection := Self;
-  _LockRecv;
+  FWsSender.CheckTimeout;
+  if not _TryLockRecv then Exit;
   try
     _StopParserIfDisconnected;
-    try
-      FWsParser.CheckTimeout;
-    finally
-      FWsSender.CheckTimeout;
-      _StopParserIfDisconnected;
-    end;
+    if not IsClosed then FWsParser.CheckTimeout;
+    _StopParserIfDisconnected;
   finally
     _UnlockRecv;
   end;
@@ -936,7 +985,7 @@ end;
 procedure TCrossWebSocketClientConnection._WsSend(AOpCode: Byte; AFin: Boolean;
   AData: Pointer; ACount: NativeInt; ACallback: TWsClientCallback);
 begin
-  if (FWebSocket = nil) or (ConnectStatus in [csDisconnected, csClosed]) then
+  if (_Client = nil) or (ConnectStatus in [csDisconnected, csClosed]) then
   begin
     if Assigned(ACallback) then ACallback(False);
     Exit;
@@ -1003,11 +1052,13 @@ procedure TCrossWebSocketClient.LogicDisconnected(
   const AConnection: ICrossConnection);
 var
   LConnectionObj: TCrossWebSocketClientConnection;
+  LState: IInterface;
 begin
   LConnectionObj := AConnection as TCrossWebSocketClientConnection;
   try
-    if (LConnectionObj.FWebSocket <> nil) then
-      LConnectionObj.FWebSocket._OnClose(AConnection as ICrossWebSocketClientConnection);
+    LState := LConnectionObj._Client;
+    if LState <> nil then
+      (LState as TWsClientState)._Close(AConnection as ICrossWebSocketClientConnection, 0);
   finally
     try
       // 外观可能已销毁，仍须终止该物理连接自己的协议会话。
@@ -1024,17 +1075,18 @@ function TCrossWebSocket.Close: ICrossWebSocket;
 var
   LConnection: ICrossWebSocketClientConnection;
   LStatus: TWsStatus;
+  LSerial: UInt64;
 begin
   Result := Self;
   _Lock;
   try
-    LStatus := FStatus;
-    if (LStatus = wsConnecting) and (FOpeningConnection <> nil) then LConnection := FOpeningConnection
-    else LConnection := FConnection;
+    LStatus := FClient.FStatus;
+    LSerial := FClient.FOpenSerial;
+    LConnection := FClient.FConnection;
   finally _Unlock; end;
   if LStatus = wsConnecting then
   begin
-    try _OnClose;
+    try FClient._Close(nil, LSerial);
     finally if LConnection <> nil then LConnection.Close; end;
   end else if (LStatus = wsConnected) and (LConnection <> nil) then
     LConnection.WsClose;
@@ -1048,9 +1100,9 @@ begin
   _Lock;
   try
     LOpenEvents := FOnOpenEvents.ToArray;
-    LCloseEvents := FOnCloseEvents.ToArray;
+    LCloseEvents := FClient.FOnCloseEvents.ToArray;
     FOnOpenEvents.Clear;
-    FOnCloseEvents.Clear;
+    FClient.FOnCloseEvents.Clear;
   finally
     _Unlock;
   end;
@@ -1063,7 +1115,7 @@ end;
 procedure TCrossWebSocket.TestTriggerCloseEvent;
 begin
   _Lock;
-  try if FStatus = wsDisconnected then FStatus := wsConnecting;
+  try if FClient.FStatus = wsDisconnected then FClient.FStatus := wsConnecting;
   finally _Unlock; end;
   _OnClose;
 end;
@@ -1075,15 +1127,12 @@ begin
   FMgr := AMgr;
   FUrl := AUrl;
 
-  FLock := TLock.Create;
+  FClient := TWsClientState.Create;
+  FState := FClient;
 
   FOnOpenRequestEvents := TList<TWsClientOnOpenRequest>.Create;
   FOnOpenResponseEvents := TList<TWsClientOnOpenResponse>.Create;
   FOnOpenEvents := TList<TWsClientOnOpen>.Create;
-  FOnMessageEvents := TList<TWsOnMessage>.Create;
-  FOnCloseEvents := TList<TWsClientOnClose>.Create;
-  FOnPingEvents := TList<TWsClientOnPing>.Create;
-  FOnPongEvents := TList<TWsClientOnPong>.Create;
 end;
 
 constructor TCrossWebSocket.Create(const AUrl: string);
@@ -1092,49 +1141,37 @@ begin
 end;
 
 destructor TCrossWebSocket.Destroy;
+var
+  LConnection: ICrossWebSocketClientConnection;
 begin
-  FStatus := wsShutdown;
-
-  if (FLock <> nil) then
+  if FClient <> nil then
   begin
     _Lock;
     try
-      if (FConnection <> nil) then
-      begin
-        FConnection.FWebSocket := nil;
-        FConnection.Close;
-        FConnection := nil;
-      end;
-      if FOpeningConnection <> nil then
-      begin
-        FOpeningConnection.Close;
-        FOpeningConnection := nil;
-      end;
-
-      FreeAndNil(FOnOpenRequestEvents);
-      FreeAndNil(FOnOpenResponseEvents);
-      FreeAndNil(FOnOpenEvents);
-      FreeAndNil(FOnMessageEvents);
-      FreeAndNil(FOnCloseEvents);
-
-      FreeAndNil(FOnPingEvents);
-      FreeAndNil(FOnPongEvents);
+      FClient.FStatus := wsShutdown;
+      LConnection := FClient.FConnection;
+      FClient.FConnection := nil;
     finally
       _Unlock;
     end;
   end;
-
-  inherited;
+  // 关闭会回调协议和接收路径，不可持有外观锁。
+  try
+    if LConnection <> nil then LConnection.Close;
+  finally
+    FreeAndNil(FOnOpenRequestEvents);
+    FreeAndNil(FOnOpenResponseEvents);
+    FreeAndNil(FOnOpenEvents);
+    FState := nil;
+    inherited;
+  end;
 end;
 
 function TCrossWebSocket.GetStatus: TWsStatus;
 begin
   _Lock;
   try
-    Result := FStatus;
-
-    if (FStatus = wsConnected) and (FConnection = nil) then
-      Result := wsDisconnected;
+    Result := FClient.FStatus;
   finally
     _Unlock;
   end;
@@ -1149,7 +1186,7 @@ function TCrossWebSocket.OnClose(const ACallback: TWsClientOnClose): ICrossWebSo
 begin
   _Lock;
   try
-    FOnCloseEvents.Add(ACallback);
+    FClient.FOnCloseEvents.Add(ACallback);
   finally
     _Unlock;
   end;
@@ -1162,7 +1199,7 @@ function TCrossWebSocket.OnMessage(
 begin
   _Lock;
   try
-    FOnMessageEvents.Add(ACallback);
+    FClient.FOnMessageEvents.Add(ACallback);
   finally
     _Unlock;
   end;
@@ -1210,7 +1247,7 @@ function TCrossWebSocket.OnPing(const ACallback: TWsClientOnPing): ICrossWebSock
 begin
   _Lock;
   try
-    FOnPingEvents.Add(ACallback);
+    FClient.FOnPingEvents.Add(ACallback);
   finally
     _Unlock;
   end;
@@ -1222,7 +1259,7 @@ function TCrossWebSocket.OnPong(const ACallback: TWsClientOnPong): ICrossWebSock
 begin
   _Lock;
   try
-    FOnPongEvents.Add(ACallback);
+    FClient.FOnPongEvents.Add(ACallback);
   finally
     _Unlock;
   end;
@@ -1241,11 +1278,11 @@ begin
   Result := LWebSocket;
   _Lock;
   try
-    if (FStatus in [wsConnecting, wsConnected]) then Exit;
-    FStatus := wsConnecting;
-    if FOpenSerial = High(UInt64) then FOpenSerial := 0;
-    Inc(FOpenSerial);
-    LOpenSerial := FOpenSerial;
+    if FClient.FDispatchingOpen or (FClient.FStatus in [wsConnecting, wsConnected, wsShutdown]) then Exit;
+    FClient.FStatus := wsConnecting;
+    if FClient.FOpenSerial = High(UInt64) then FClient.FOpenSerial := 0;
+    Inc(FClient.FOpenSerial);
+    LOpenSerial := FClient.FOpenSerial;
   finally
     _Unlock;
   end;
@@ -1260,9 +1297,9 @@ begin
     begin
       _Lock;
       try
-        if (FOpenSerial <> LOpenSerial) or (FStatus <> wsConnecting) then
+        if (FClient.FOpenSerial <> LOpenSerial) or (FClient.FStatus <> wsConnecting) then
           raise Exception.Create('WebSocket 打开已取消');
-        FOpeningConnection := ARequest.Connection as ICrossWebSocketClientConnection;
+        FClient.FConnection := ARequest.Connection as ICrossWebSocketClientConnection;
       finally _Unlock; end;
       {
         GET /websocket-endpoint HTTP/1.1
@@ -1277,7 +1314,8 @@ begin
       ARequest.Header[HEADER_SEC_WEBSOCKET_KEY] := LSecWebSocketKey;
       ARequest.Header[HEADER_SEC_WEBSOCKET_VERSION] := WEBSOCKET_VERSION;
       PrepareOpenRequest(ARequest);
-      _OnOpenRequest(ARequest);
+      _OnOpenRequest(ARequest, LOpenSerial);
+      if not _IsCurrentOpen(LOpenSerial) then raise Exception.Create('WebSocket 打开已取消');
       ValidateOpenRequest(ARequest);
       // 按扩展回调之后实际发送的 key 和子协议验证响应。
       LSecWebSocketAccept := TCrossWebSocketParser.MakeSecWebSocketAccept(
@@ -1304,81 +1342,61 @@ begin
           Exit;
         end;
         try
-          _OnOpenResponse(AResponse);
-        except
-          if AResponse <> nil then _CloseCrossData(AResponse.Connection);
-          if _IsCurrentOpen(LOpenSerial) then _OnClose;
-          raise;
-        end;
-        // 连接失败
-        if (AResponse = nil) then
-        begin
-          if _IsCurrentOpen(LOpenSerial) then _OnClose;
-          Exit;
-        end;
-
-        // 验证失败
-        LValid := (AResponse.StatusCode = 101) and (AResponse.Connection <> nil)
-          and not AResponse.Connection.IsClosed
-          and TCrossWebSocketParser.IsValidHttpVersion((AResponse as TCrossHttpClientResponse).Version)
-          and AResponse.Header.ContainsToken(HEADER_UPGRADE, WEBSOCKET)
-          and AResponse.Header.ContainsToken(HEADER_CONNECTION, HEADER_UPGRADE);
-        LValid := AResponse.Header.GetHeaderValues(HEADER_UPGRADE, LUpgrade) and LValid;
-        LValid := LValid and (Length(LUpgrade) = 1);
-        if Length(LUpgrade) = 1 then LValid := LValid and SameText(LUpgrade[0], WEBSOCKET);
-        LValid := AResponse.Header.GetHeaderValues(HEADER_SEC_WEBSOCKET_ACCEPT, LAccept) and LValid;
-        LValid := LValid and (Length(LAccept) = 1);
-        if Length(LAccept) = 1 then LValid := LValid and (LAccept[0].Trim = LSecWebSocketAccept);
-        // 当前没有实现协议扩展，不能仅因用户写入请求头就接受压缩等扩展。
-        LValid := LValid and not AResponse.Header.ExistsParam('Sec-WebSocket-Extensions');
-        if AResponse.Header.GetHeaderValues('Sec-WebSocket-Protocol', LSelected) then
-        begin
-          LProtocolFound := False;
-          if (Length(LSelected) = 1) and (LSelected[0] <> '') then
+          _OnOpenResponse(AResponse, LOpenSerial);
+          // 连接失败
+          if (AResponse = nil) then
           begin
-            for LOffer in LProtocols do
-              // LProtocols 是请求初始化后的提议快照；此处比对它，不读取后来可能变化的 Header。
-              // Encode 会拒绝非法发送值；下方校验只让合法提议参与子协议匹配。
-              if TCrossHttpUtils.IsValidHeaderValue(LOffer) then
-                for LToken in LOffer.Split([',']) do
-                  if LToken.Trim = LSelected[0] then LProtocolFound := True;
-            for C in LSelected[0] do
-              if not TCrossHttpUtils.IsTokenChar(C) then LProtocolFound := False;
+            FClient._Close(nil, LOpenSerial);
+            Exit;
           end;
-          LValid := LValid and LProtocolFound;
-        end;
-        if LValid then LValid := ValidateOpenResponse(AResponse);
-        LValid := LValid and _IsCurrentOpen(LOpenSerial);
-        if not LValid then
-        begin
-          // 101 已从 HTTP 池移出；握手拒绝必须真正关闭，不能只改变 WS 状态。
-          _CloseCrossData(AResponse.Connection);
-          if _IsCurrentOpen(LOpenSerial) then _OnClose;
-          Exit;
-        end;
 
-        // 握手成功
-        _Lock;
-        try
-          LValid := (FOpenSerial = LOpenSerial) and (FStatus = wsConnecting);
-          if LValid then
+          // 验证失败
+          LValid := (AResponse.StatusCode = 101) and (AResponse.Connection <> nil)
+            and not AResponse.Connection.IsClosed
+            and TCrossWebSocketParser.IsValidHttpVersion((AResponse as TCrossHttpClientResponse).Version)
+            and AResponse.Header.ContainsToken(HEADER_UPGRADE, WEBSOCKET)
+            and AResponse.Header.ContainsToken(HEADER_CONNECTION, HEADER_UPGRADE);
+          LValid := AResponse.Header.GetHeaderValues(HEADER_UPGRADE, LUpgrade) and LValid;
+          LValid := LValid and (Length(LUpgrade) = 1);
+          if Length(LUpgrade) = 1 then LValid := LValid and SameText(LUpgrade[0], WEBSOCKET);
+          LValid := AResponse.Header.GetHeaderValues(HEADER_SEC_WEBSOCKET_ACCEPT, LAccept) and LValid;
+          LValid := LValid and (Length(LAccept) = 1);
+          if Length(LAccept) = 1 then LValid := LValid and (LAccept[0].Trim = LSecWebSocketAccept);
+          // 当前没有实现协议扩展，不能仅因用户写入请求头就接受压缩等扩展。
+          LValid := LValid and not AResponse.Header.ExistsParam('Sec-WebSocket-Extensions');
+          if AResponse.Header.GetHeaderValues('Sec-WebSocket-Protocol', LSelected) then
           begin
-            FConnection := AResponse.Connection as TCrossWebSocketClientConnection;
-            FOpeningConnection := nil;
-            FConnection.FWebSocket := Self;
-            FConnection.FIsWebSocket := True;
+            LProtocolFound := False;
+            if (Length(LSelected) = 1) and (LSelected[0] <> '') then
+            begin
+              for LOffer in LProtocols do
+                // LProtocols 是请求初始化后的提议快照；此处比对它，不读取后来可能变化的 Header。
+                // Encode 会拒绝非法发送值；下方校验只让合法提议参与子协议匹配。
+                if TCrossHttpUtils.IsValidHeaderValue(LOffer) then
+                  for LToken in LOffer.Split([',']) do
+                    if LToken.Trim = LSelected[0] then LProtocolFound := True;
+              for C in LSelected[0] do
+                if not TCrossHttpUtils.IsTokenChar(C) then LProtocolFound := False;
+            end;
+            LValid := LValid and LProtocolFound;
           end;
-        finally _Unlock; end;
-        if not LValid then
-        begin
-          _CloseCrossData(AResponse.Connection);
-          Exit;
-        end;
-        try
-          _OnOpen;
-          (AResponse.Connection as TCrossWebSocketClientConnection).CompleteHandshake;
+          if LValid then LValid := ValidateOpenResponse(AResponse);
+          LValid := LValid and _IsCurrentOpen(LOpenSerial);
+          if not LValid then
+          begin
+            // 101 已从 HTTP 池移出；握手拒绝必须真正关闭，不能只改变 WS 状态。
+            _CloseCrossData(AResponse.Connection);
+            FClient._Close(nil, LOpenSerial);
+            Exit;
+          end;
+
+          _PublishOpen(AResponse.Connection as ICrossWebSocketClientConnection, LOpenSerial);
         except
-          _CloseCrossData(AResponse.Connection);
+          try
+            if AResponse <> nil then _CloseCrossData(AResponse.Connection);
+          finally
+            FClient._Close(nil, LOpenSerial);
+          end;
           raise;
         end;
       finally
@@ -1387,138 +1405,198 @@ begin
     end);
 end;
 
-procedure TCrossWebSocket.Ping;
+function TCrossWebSocket.GetConnectedForSend: ICrossWebSocketClientConnection;
 begin
-  if (GetStatus = wsConnected) then
-    FConnection.WsPing;
+  _Lock;
+  try
+    if FClient.FStatus = wsConnected then Result := FClient.FConnection else Result := nil;
+  finally
+    _Unlock;
+  end;
+end;
+
+procedure TCrossWebSocket.Ping;
+var
+  LConnection: ICrossWebSocketClientConnection;
+begin
+  LConnection := GetConnectedForSend;
+  if LConnection <> nil then
+    LConnection.WsPing;
 end;
 
 procedure TCrossWebSocket.Send(const AData: Pointer; const ACount: NativeInt;
   const ACallback: TWsClientCallback);
+var
+  LConnection: ICrossWebSocketClientConnection;
 begin
-  if (GetStatus = wsConnected) then
-    FConnection.WsSend(AData, ACount, ACallback)
+  LConnection := GetConnectedForSend;
+  if LConnection <> nil then
+    (LConnection as TCrossWebSocketClientConnection).WsSend(AData, ACount, ACallback)
   else if Assigned(ACallback) then
     ACallback(False);
 end;
 
 procedure TCrossWebSocket.Send(const AData; const ACount: NativeInt;
   const ACallback: TWsClientCallback);
+var
+  LConnection: ICrossWebSocketClientConnection;
 begin
-  if (GetStatus = wsConnected) then
-    FConnection.WsSend(AData, ACount, ACallback)
+  LConnection := GetConnectedForSend;
+  if LConnection <> nil then
+    LConnection.WsSend(AData, ACount, ACallback)
   else if Assigned(ACallback) then
     ACallback(False);
 end;
 
 procedure TCrossWebSocket.Send(const AData: TBytes; const AOffset,
   ACount: NativeInt; const ACallback: TWsClientCallback);
+var
+  LConnection: ICrossWebSocketClientConnection;
 begin
-  if (GetStatus = wsConnected) then
-    FConnection.WsSend(AData, AOffset, ACount, ACallback)
+  LConnection := GetConnectedForSend;
+  if LConnection <> nil then
+    LConnection.WsSend(AData, AOffset, ACount, ACallback)
   else if Assigned(ACallback) then
     ACallback(False);
 end;
 
 procedure TCrossWebSocket.Send(const AData: TBytes;
   const ACallback: TWsClientCallback);
+var
+  LConnection: ICrossWebSocketClientConnection;
 begin
-  if (GetStatus = wsConnected) then
-    FConnection.WsSend(AData, ACallback)
+  LConnection := GetConnectedForSend;
+  if LConnection <> nil then
+    LConnection.WsSend(AData, ACallback)
   else if Assigned(ACallback) then
     ACallback(False);
 end;
 
 procedure TCrossWebSocket.Send(const AData: string;
   const ACallback: TWsClientCallback);
+var
+  LConnection: ICrossWebSocketClientConnection;
 begin
-  if (GetStatus = wsConnected) then
-    FConnection.WsSend(AData, ACallback)
+  LConnection := GetConnectedForSend;
+  if LConnection <> nil then
+    LConnection.WsSend(AData, ACallback)
   else if Assigned(ACallback) then
     ACallback(False);
 end;
 
 procedure TCrossWebSocket.Send(const AData: TWsClientChunkDataFunc;
   const ACallback: TWsClientCallback);
+var
+  LConnection: ICrossWebSocketClientConnection;
 begin
-  if (GetStatus = wsConnected) then
-    FConnection.WsSend(AData, ACallback)
+  LConnection := GetConnectedForSend;
+  if LConnection <> nil then
+    LConnection.WsSend(AData, ACallback)
   else if Assigned(ACallback) then
     ACallback(False);
 end;
 
 procedure TCrossWebSocket.Send(const AData: TStream; const AOffset,
   ACount: Int64; const ACallback: TWsClientCallback);
+var
+  LConnection: ICrossWebSocketClientConnection;
 begin
-  if (GetStatus = wsConnected) then
-    FConnection.WsSend(AData, AOffset, ACount, ACallback)
+  LConnection := GetConnectedForSend;
+  if LConnection <> nil then
+    LConnection.WsSend(AData, AOffset, ACount, ACallback)
   else if Assigned(ACallback) then
     ACallback(False);
 end;
 
 procedure TCrossWebSocket.Send(const AData: TStream;
   const ACallback: TWsClientCallback);
+var
+  LConnection: ICrossWebSocketClientConnection;
 begin
-  if (GetStatus = wsConnected) then
-    FConnection.WsSend(AData, ACallback)
+  LConnection := GetConnectedForSend;
+  if LConnection <> nil then
+    LConnection.WsSend(AData, ACallback)
   else if Assigned(ACallback) then
     ACallback(False);
 end;
 
 procedure TCrossWebSocket._Lock;
 begin
+  FClient.FLock.Enter;
+end;
+
+procedure TWsClientState._NotifyClose(const AEvents: TArray<TWsClientOnClose>);
+var
+  LEvent: TWsClientOnClose;
+begin
+  for LEvent in AEvents do
+    if Assigned(LEvent) then
+    try
+      LEvent();
+    except
+      on E: Exception do _LogException('WebSocket client OnClose', E);
+    end;
+end;
+
+procedure TWsClientState._Close(const AConnection: ICrossWebSocketClientConnection;
+  const ASerial: UInt64);
+var
+  LConnection: ICrossWebSocketClientConnection;
+  LEvents: TArray<TWsClientOnClose>;
+begin
   FLock.Enter;
+  try
+    // 握手未拿到物理连接时按轮次取消。物理断线则必须仍是当前连接。
+    if (FStatus in [wsDisconnected, wsShutdown])
+      or ((ASerial <> 0) and (FOpenSerial <> ASerial))
+      or ((AConnection <> nil) and (AConnection <> FConnection)) then Exit;
+    FStatus := wsDisconnected;
+    LConnection := FConnection;
+    FConnection := nil;
+    if FDispatchingOpen then
+      FDelayedClose := FOnCloseEvents.ToArray
+    else
+      LEvents := FOnCloseEvents.ToArray;
+  finally
+    FLock.Leave;
+  end;
+  try
+    if LConnection <> nil then
+      (LConnection as TCrossWebSocketClientConnection)._CloseProtocol;
+  finally
+    _NotifyClose(LEvents);
+  end;
 end;
 
 procedure TCrossWebSocket._OnClose(const AConnection: ICrossWebSocketClientConnection);
-var
-  LConnection: ICrossWebSocketClientConnection;
-  LOnCloseEvents: TArray<TWsClientOnClose>;
-  LOnCloseEvent: TWsClientOnClose;
 begin
-  if (GetStatus = wsShutdown) then Exit;
-
-  _Lock;
-  try
-    // 重连后旧物理连接的晚到关闭不能清掉新会话。
-    if (AConnection <> nil) and
-      (FConnection <> (AConnection as TCrossWebSocketClientConnection)) and
-      (FOpeningConnection <> AConnection) then Exit;
-    if (FStatus = wsDisconnected) and (FConnection = nil) and (FOpeningConnection = nil) then Exit;
-    FStatus := wsDisconnected;
-    LOnCloseEvents := FOnCloseEvents.ToArray;
-
-    if (FConnection <> nil) then
-    begin
-      LConnection := FConnection;
-      FConnection.FWebSocket := nil;
-      FConnection := nil;
-    end else
-      LConnection := FOpeningConnection;
-    FOpeningConnection := nil;
-  finally
-    _Unlock;
-  end;
-
-  if LConnection <> nil then
-    (LConnection as TCrossWebSocketClientConnection)._CloseProtocol;
-
-  for LOnCloseEvent in LOnCloseEvents do
-    if Assigned(LOnCloseEvent) then
-      LOnCloseEvent();
+  FClient._Close(AConnection, 0);
 end;
 
 function TCrossWebSocket._IsCurrentOpen(const ASerial: UInt64): Boolean;
 begin
   _Lock;
-  try Result := (FOpenSerial = ASerial) and (FStatus = wsConnecting);
-  finally _Unlock; end;
+  try
+    Result := (FClient.FOpenSerial = ASerial) and (FClient.FStatus = wsConnecting);
+  finally
+    _Unlock;
+  end;
+end;
+
+function TCrossWebSocket.IsOpeningConnection(const AConnection: ICrossWebSocketClientConnection): Boolean;
+begin
+  _Lock;
+  try
+    Result := (FClient.FStatus = wsConnecting) and (FClient.FConnection = AConnection)
+      and (AConnection.ConnectStatus = csConnected);
+  finally
+    _Unlock;
+  end;
 end;
 
 function TCrossWebSocket.GetConnection: ICrossWebSocketClientConnection;
 begin
-  _Lock;
-  try Result := FConnection; finally _Unlock; end;
+  Result := GetConnectedForSend;
 end;
 
 procedure TCrossWebSocket.PrepareOpenRequest(const ARequest: ICrossHttpClientRequest);
@@ -1534,31 +1612,32 @@ begin
   Result := True;
 end;
 
-procedure TCrossWebSocket._OnMessage(const AMessageType: TWsMessageType;
-  const AMessageData: TBytes; const AProtocolOnMessage: TWsClientOnMessage);
+procedure TWsClientState._Message(const AConnection: ICrossWebSocketClientConnection;
+  const AMessageType: TWsMessageType; const AMessageData: TBytes;
+  const AProtocolOnMessage: TWsClientOnMessage);
 var
-  LOnMessageEvents: TArray<TWsOnMessage>;
-  LOnMessageEvent: TWsOnMessage;
+  LEvents: TArray<TWsOnMessage>;
+  LEvent: TWsOnMessage;
 begin
-  if (GetStatus = wsShutdown) then Exit;
-
-  _Lock;
+  FLock.Enter;
   try
-    LOnMessageEvents := FOnMessageEvents.ToArray;
+    if (FStatus <> wsConnected) or (FConnection <> AConnection) then Exit;
+    LEvents := FOnMessageEvents.ToArray;
   finally
-    _Unlock;
+    FLock.Leave;
   end;
-
-  // 协议回调可以关闭或释放外观，公开事件仍使用进入时的独立快照。
   if Assigned(AProtocolOnMessage) then
     AProtocolOnMessage(AMessageType, AMessageData);
-
-  for LOnMessageEvent in LOnMessageEvents do
-    if Assigned(LOnMessageEvent) then
-      LOnMessageEvent(AMessageType, AMessageData);
+  for LEvent in LEvents do
+  begin
+    if (AConnection.ConnectStatus <> csConnected)
+      or (AConnection as TCrossWebSocketClientConnection).FWsSender.IsClosing then Break;
+    if Assigned(LEvent) then LEvent(AMessageType, AMessageData);
+  end;
 end;
 
-procedure TCrossWebSocket._OnOpenRequest(const ARequest: ICrossHttpClientRequest);
+procedure TCrossWebSocket._OnOpenRequest(const ARequest: ICrossHttpClientRequest;
+  const ASerial: UInt64);
 var
   LOnOpenRequestEvents: TArray<TWsClientOnOpenRequest>;
   LOnOpenRequestEvent: TWsClientOnOpenRequest;
@@ -1573,11 +1652,14 @@ begin
   end;
 
   for LOnOpenRequestEvent in LOnOpenRequestEvents do
-    if Assigned(LOnOpenRequestEvent) then
-      LOnOpenRequestEvent(ARequest);
+  begin
+    if not _IsCurrentOpen(ASerial) then Break;
+    if Assigned(LOnOpenRequestEvent) then LOnOpenRequestEvent(ARequest);
+  end;
 end;
 
-procedure TCrossWebSocket._OnOpenResponse(const AResponse: ICrossHttpClientResponse);
+procedure TCrossWebSocket._OnOpenResponse(const AResponse: ICrossHttpClientResponse;
+  const ASerial: UInt64);
 var
   LOnOpenResponseEvents: TArray<TWsClientOnOpenResponse>;
   LOnOpenResponseEvent: TWsClientOnOpenResponse;
@@ -1592,33 +1674,75 @@ begin
   end;
 
   for LOnOpenResponseEvent in LOnOpenResponseEvents do
-    if Assigned(LOnOpenResponseEvent) then
-      LOnOpenResponseEvent(AResponse);
+  begin
+    if not _IsCurrentOpen(ASerial) then Break;
+    if Assigned(LOnOpenResponseEvent) then LOnOpenResponseEvent(AResponse);
+  end;
 end;
 
-procedure TCrossWebSocket._OnOpen;
+procedure TCrossWebSocket._PublishOpen(const AConnection: ICrossWebSocketClientConnection;
+  const ASerial: UInt64);
 var
-  LConnection: ICrossWebSocketClientConnection;
-  LOnOpenEvents: TArray<TWsClientOnOpen>;
-  LOnOpenEvent: TWsClientOnOpen;
+  LConnection: TCrossWebSocketClientConnection;
+  LEvents: TArray<TWsClientOnOpen>;
+  LDelayed: TArray<TWsClientOnClose>;
+  LEvent: TWsClientOnOpen;
+  LValid: Boolean;
 begin
-  if (GetStatus = wsShutdown) then Exit;
-
+  LConnection := AConnection as TCrossWebSocketClientConnection;
   _Lock;
   try
-    if (FStatus <> wsConnecting) or (FConnection = nil) then Exit;
-    FStatus := wsConnected;
-    LConnection := FConnection;
-    LOnOpenEvents := FOnOpenEvents.ToArray;
+    LValid := (FClient.FOpenSerial = ASerial) and (FClient.FStatus = wsConnecting)
+      and (FClient.FConnection = AConnection) and LConnection._BindClient(FState);
   finally
     _Unlock;
   end;
+  if not LValid then
+  begin
+    _CloseCrossData(AConnection);
+    FClient._Close(nil, ASerial);
+    Exit;
+  end;
 
-  DoOnOpen(LConnection);
-
-  for LOnOpenEvent in LOnOpenEvents do
-    if Assigned(LOnOpenEvent) then
-      LOnOpenEvent();
+  // 协议准备可能与关闭和下一轮握手交错，完成后再次核对物理连接与轮次。
+  DoOnOpen(AConnection);
+  _Lock;
+  try
+    LValid := (FClient.FOpenSerial = ASerial) and IsOpeningConnection(AConnection);
+    if LValid then
+    begin
+      LEvents := FOnOpenEvents.ToArray;
+      FClient.FStatus := wsConnected;
+      FClient.FDispatchingOpen := True;
+    end;
+  finally
+    _Unlock;
+  end;
+  if not LValid then
+  begin
+    _CloseCrossData(AConnection);
+    FClient._Close(nil, ASerial);
+    Exit;
+  end;
+  try
+    for LEvent in LEvents do
+    begin
+      if (GetConnectedForSend <> AConnection) or LConnection.FWsSender.IsClosing
+        or (AConnection.ConnectStatus <> csConnected) then Break;
+      if Assigned(LEvent) then LEvent();
+    end;
+  finally
+    _Lock;
+    try
+      FClient.FDispatchingOpen := False;
+      LDelayed := FClient.FDelayedClose;
+      FClient.FDelayedClose := nil;
+    finally
+      _Unlock;
+    end;
+    FClient._NotifyClose(LDelayed);
+  end;
+  if GetConnectedForSend = AConnection then LConnection.CompleteHandshake;
 end;
 
 procedure TCrossWebSocket.DoOnOpen(
@@ -1626,47 +1750,33 @@ procedure TCrossWebSocket.DoOnOpen(
 begin
 end;
 
-procedure TCrossWebSocket._OnPing;
+procedure TWsClientState._Control(const AConnection: ICrossWebSocketClientConnection;
+  const AOpCode: Byte);
 var
-  LOnPingEvents: TArray<TWsClientOnPing>;
-  LOnPingEvent: TWsClientOnClose;
+  LEvents: TArray<TWsClientOnPing>;
+  LEvent: TWsClientOnPing;
 begin
-  if (GetStatus = wsShutdown) then Exit;
-
-  _Lock;
+  FLock.Enter;
   try
-    LOnPingEvents := FOnPingEvents.ToArray;
+    if (FStatus <> wsConnected) or (FConnection <> AConnection) then Exit;
+    case AOpCode of
+      WS_OP_PING: LEvents := FOnPingEvents.ToArray;
+      WS_OP_PONG: LEvents := FOnPongEvents.ToArray;
+    end;
   finally
-    _Unlock;
+    FLock.Leave;
   end;
-
-  for LOnPingEvent in LOnPingEvents do
-    if Assigned(LOnPingEvent) then
-      LOnPingEvent();
-end;
-
-procedure TCrossWebSocket._OnPong;
-var
-  LOnPongEvents: TArray<TWsClientOnPing>;
-  LOnPongEvent: TWsClientOnClose;
-begin
-  if (GetStatus = wsShutdown) then Exit;
-
-  _Lock;
-  try
-    LOnPongEvents := FOnPongEvents.ToArray;
-  finally
-    _Unlock;
+  for LEvent in LEvents do
+  begin
+    if (AConnection.ConnectStatus <> csConnected)
+      or (AConnection as TCrossWebSocketClientConnection).FWsSender.IsClosing then Break;
+    if Assigned(LEvent) then LEvent();
   end;
-
-  for LOnPongEvent in LOnPongEvents do
-    if Assigned(LOnPongEvent) then
-      LOnPongEvent();
 end;
 
 procedure TCrossWebSocket._Unlock;
 begin
-  FLock.Leave;
+  FClient.FLock.Leave;
 end;
 
 { TCrossWebSocketMgr }
@@ -1691,6 +1801,8 @@ end;
 
 function TCrossWebSocketMgr.CreateHttpCli(
   const AProtocol: string): ICrossHttpClientSocket;
+var
+  LWssClient: ICrossHttpClientSocket;
 begin
   if TStrUtils.SameText(AProtocol, WS) then
   begin
@@ -1708,9 +1820,11 @@ begin
   begin
     if (FWssCli = nil) then
     begin
-      FWssCli := TCrossWebSocketClient.Create(
+      LWssClient := TCrossWebSocketClient.Create(
         Self, FIoThreads, -1, -1,
         True, False, False, ctNone);
+      RegisterTlsClient(LWssClient);
+      FWssCli := LWssClient;
       FWsCliArr := FWsCliArr + [FWssCli];
     end;
 
@@ -1737,6 +1851,11 @@ begin
   LWebSocket := TCrossWebSocket.Create(Self, AUrl);
 
   Result := LWebSocket;
+end;
+
+function TCrossWebSocketMgr.GetTimeoutClients: TArray<ICrossHttpClientSocket>;
+begin
+  Result := inherited GetTimeoutClients + FWsCliArr;
 end;
 
 destructor TCrossWebSocketMgr.Destroy;

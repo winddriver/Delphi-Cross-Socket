@@ -987,7 +987,7 @@ type
   private
     FProtocol, FRawHost, FHost: string;
     FPort: Word;
-    FPending: Integer;
+    FPending, FRequestGeneration: Integer;
     FWatch: TSimpleWatch;
     FStatus: Integer; // TRequestStatus
 
@@ -1116,6 +1116,8 @@ type
     FStateLock: ILock;
     FAdmission: IInterface;
     FAdmissionReleased: Integer;
+    FCancelGeneration: Integer;
+    FQueueDeadline: UInt64;
     FSendState: Integer; // 0 尚未开始，1 发送链使用中，2 已不再使用。
     FSendCb: TCrossHttpRequestSendProc;
     FSeparateSend: Boolean;
@@ -1266,7 +1268,8 @@ type
     FPort, FLocalPort: Word;
     FRequestQueue: TRequestQueue;
     FConnections: TClientConnections;
-    FConnCount, FConnectingCount: Integer;
+    FConnCount, FConnectingCount, FDispatchCount: Integer;
+    FNextQueueDeadline: UInt64;
     FLock: ILock;
     FRequestLimit: Integer;
     FRequestCount: IInterface;
@@ -1274,6 +1277,8 @@ type
     procedure _Lock; inline;
     procedure _Unlock; inline;
     function _IsClosing: Boolean; inline;
+    function _Canceled(const ARequest: TCrossHttpClientRequest): Boolean;
+    procedure _ExpireQueue(const ANow: UInt64);
     procedure _CancelRequest(const ARequest: TCrossHttpClientRequest);
     function _TryBeginConnect: Boolean;
     function _TryAdmitRequest(const ARequest: TCrossHttpClientRequest): Boolean;
@@ -1321,6 +1326,7 @@ type
     FLocalPort: Word;
     FProxySettings: TCrossProxySettings;
 
+    procedure _ExpireQueues;
     procedure _LockServerDock; inline;
     procedure _UnlockServerDock; inline;
 
@@ -1373,13 +1379,14 @@ type
     class function GetDefault: ICrossHttpClient; static;
   private
     FIoThreads, FMaxConnsPerServer, FMaxCompressRatio: Integer;
-    FMaxPendingRequestsPerServer: Integer;
-    FClosing: Integer;
+    FMaxPendingRequestsPerServer, FQueueTimeout: Integer;
+    FClosing, FCancelGeneration, FCancelDepth: Integer;
     FCompressType: TCompressType;
     FLock: ILock;
     FTimer: IEasyTimer;
     FHttpCli, FHttpsCli: ICrossHttpClientSocket;
     FHttpCliArr: TArray<ICrossHttpClientSocket>;
+    FTlsClients: TArray<ICrossHttpClientSocket>;
     FRequestTimeout, FIdleout, FConnectTimeout: Integer;
     FReUseConnection, FAutoUrlEncode: Boolean;
     FPreserveResponseEntity: Boolean;
@@ -1393,13 +1400,16 @@ type
 
     procedure _ProcTimeout;
     procedure _UpdateCliOptions;
-    procedure _ApplyTlsOptions(const ACli: ICrossHttpClientSocket);
+    type TTlsClientUpdate = reference to procedure(const AClient: ICrossHttpClientSocket);
+    procedure _UpdateTlsClients(const AUpdate: TTlsClientUpdate);
     procedure _SubmitRequest(const ARequest: ICrossHttpClientRequest);
   protected
     procedure _Lock; inline;
     procedure _Unlock; inline;
 
     function CreateHttpCli(const AProtocol: string): ICrossHttpClientSocket; virtual;
+    function GetTimeoutClients: TArray<ICrossHttpClientSocket>; virtual;
+    procedure RegisterTlsClient(const AClient: ICrossHttpClientSocket);
 
     function GetIdleout: Integer;
     function GetIoThreads: Integer;
@@ -1437,6 +1447,7 @@ type
 
     procedure Prepare(const AProtocols: array of string);
 
+    function NewWithSameOptions: ICrossHttpClient;
     procedure CancelAll; virtual;
     procedure DoRequestWithSend(const AMethod, AUrl: string;
       const AHttpHeaders: THttpHeader;
@@ -1535,6 +1546,8 @@ type
     // 首次请求前配置；每个新 server 池快照，已有池不追溯修改。<=0 不限。
     // 包括排队、连接建立中和活动请求，完成/取消后归还额度。
     property MaxPendingRequestsPerServer: Integer read FMaxPendingRequestsPerServer write FMaxPendingRequestsPerServer;
+    // 每笔请求首次进入等待队列时读取，单位秒，默认 0 表示不限制。
+    property QueueTimeout: Integer read FQueueTimeout write FQueueTimeout;
     property MaxConnsPerServer: Integer read GetMaxConnsPerServer write SetMaxConnsPerServer;
     property MaxCompressRatio: Integer read GetMaxCompressRatio write SetMaxCompressRatio;
     property ReUseConnection: Boolean read GetReUseConnection write SetReUseConnection;
@@ -1559,7 +1572,16 @@ procedure ProcHttpTimeoutForTest(const AClient: TCrossHttpClient;
 {$IFDEF CROSS_CAPACITY_TESTS}
 type TClientAdmissionTestProc = reference to procedure(const AStage: string;
   const ARequest: ICrossHttpClientRequest);
+type TClientConnectTestProc = reference to procedure(const ACallback: TCrossConnectionCallback);
+var
+  HttpClientTestConnect: TClientConnectTestProc;
+  HttpClientTestCompressors: Integer;
+  HttpClientTestCompressError: Boolean;
 procedure SetClientAdmissionTestHook(const AHook: TClientAdmissionTestProc);
+function HttpPoolAddForTest(const AClient: TCrossHttpClient;
+  const AConnection: ICrossHttpClientConnection; const AHost: string): IServerDock;
+procedure HttpPoolDisconnectForTest(const AClient: TCrossHttpClient;
+  const AConnection: ICrossHttpClientConnection);
 {$ENDIF}
 
 {$IFDEF CROSS_HTTP_SEND_TESTS}
@@ -1714,6 +1736,32 @@ end;
 
 {$IFDEF CROSS_CAPACITY_TESTS}
 var GClientAdmissionTestHook: TClientAdmissionTestProc;
+function HttpPoolAddForTest(const AClient: TCrossHttpClient;
+  const AConnection: ICrossHttpClientConnection; const AHost: string): IServerDock;
+var
+  LSocket: TCrossHttpClientSocket;
+  LConn: TCrossHttpClientConnection;
+begin
+  LSocket := AClient.CreateHttpCli(HTTP) as TCrossHttpClientSocket;
+  LSocket._LockServerDock;
+  try
+    Result := LSocket._GetServerDock(HTTP, AHost, 80);
+  finally
+    LSocket._UnlockServerDock;
+  end;
+  LConn := AConnection as TCrossHttpClientConnection;
+  LConn.FRawHost := AHost;
+  LConn.FHost := TPunycode.EncodeDomain(AHost);
+  Result.AddConnection(AConnection);
+end;
+
+procedure HttpPoolDisconnectForTest(const AClient: TCrossHttpClient;
+  const AConnection: ICrossHttpClientConnection);
+begin
+  (AConnection as TCrossHttpClientConnection)._CloseAfterEOF;
+  (AClient.CreateHttpCli(HTTP) as TCrossHttpClientSocket).LogicDisconnected(AConnection);
+end;
+
 procedure SetClientAdmissionTestHook(const AHook: TClientAdmissionTestProc);
 begin GClientAdmissionTestHook := AHook; end;
 procedure _ClientAdmissionTest(const AStage: string; const ARequest: ICrossHttpClientRequest);
@@ -1824,6 +1872,7 @@ begin
   try
     // 保存请求对象
     FRequestObj := LRequestObj;
+    FRequestGeneration := LRequestObj.FCancelGeneration;
     FRequest := ARequest;
     FSendFinished := False;
     FResponseFinished := False;
@@ -1848,6 +1897,13 @@ begin
       _RequestSendDone(LRequest, ASuccess, AAfterSend);
     end;
   try
+    if IsClosed or (LRequestObj.FCancelGeneration <>
+      AtomicCmpExchange((Owner as TCrossHttpClientSocket).FHttpClient.FCancelGeneration, 0, 0)) then
+    begin
+      LSendCb(LConnection, False);
+      TriggerResponseFailed(400, 'Request canceled');
+      Exit;
+    end;
     // 调用初始化函数
     if Assigned(LRequestObj.FInitProc) then
       LRequestObj.FInitProc(ARequest);
@@ -2075,6 +2131,13 @@ var
   LComplete: Boolean;
 begin
   LKeep := Self;
+  // 本地取消不能作为服务端正常 EOF，尤其是无长度、以关闭定界的响应。
+  if AtomicCmpExchange(FRequestGeneration, 0, 0) <> AtomicCmpExchange(
+    (Owner as TCrossHttpClientSocket).FHttpClient.FCancelGeneration, 0, 0) then
+  begin
+    TriggerResponseFailed(400, 'Request canceled');
+    Exit;
+  end;
   _ReqLock;
   try
     if FReceiveDepth > 0 then
@@ -2098,7 +2161,19 @@ begin
     Exit;
   end;
   try
-    if FHttpParser <> nil then FHttpParser.Finish;
+    if FHttpParser <> nil then
+    begin
+      // 普通 HTTP 只承认正常的读结束。OpenSSL 须收到 close_notify。
+      // 其他 TLS 后端未提供协议结束标记，继续沿用其原有 EOF 处理。
+      if (not Ssl and PeerEOF) or (Ssl {$IFNDEF __MBED_TLS__}and ProtocolEOF{$ENDIF}) then
+        FHttpParser.Finish
+      else
+      try
+        (FHttpParser as TCrossHttpParser).Fail(400, 'Connection ended before HTTP response completed');
+      except
+        on EAbort do ;
+      end;
+    end;
   finally
     _LeaveReceive;
   end;
@@ -2300,7 +2375,7 @@ procedure TCrossHttpClientConnection.SendZCompress(
 var
   LZStream: TZStreamRec;
   LZFlush: Integer;
-  LZResult: Integer;
+  LZResult, LEnded: Integer;
   LOutSize: Integer;
   LBuffer: TBytes;
 begin
@@ -2324,7 +2399,10 @@ begin
     Exit;
   end;
 
-  SendNoCompress(
+  LEnded := 0;
+  {$IFDEF CROSS_CAPACITY_TESTS}AtomicIncrement(HttpClientTestCompressors);{$ENDIF}
+  try
+    SendNoCompress(
     // CHUNK
     function(const AData: PPointer; const ADataSize: PNativeInt): Boolean
     var
@@ -2347,13 +2425,17 @@ begin
         begin
           LChunkData := nil;
           LChunkSize := 0;
-          if not Assigned(AChunkSource)
-            or not AChunkSource(@LChunkData, @LChunkSize)
-            or (LChunkData = nil)
-            or (LChunkSize <= 0) then
-            LZFlush := Z_FINISH // 如果没有后续数据了, 准备结束压缩
-          else
+          if not Assigned(AChunkSource) or not AChunkSource(@LChunkData, @LChunkSize) then
+          begin
+            LZFlush := Z_FINISH;
+            LChunkData := nil;
+            LChunkSize := 0;
+          end else
+          begin
+            if (LChunkData = nil) or (LChunkSize <= 0) or (UInt64(LChunkSize) > High(Cardinal)) then
+              raise EReadError.Create('无效的压缩输入块');
             LZFlush := Z_NO_FLUSH;
+          end;
 
           // 压缩数据输入缓冲区
           LZStream.avail_in := LChunkSize;
@@ -2369,17 +2451,16 @@ begin
         // 这种情况可以多次调用 deflate 分批压缩,
         // 直到 avail_in=0  表示当前输入缓冲区数据已压缩完毕
         LZResult := deflate(LZStream, LZFlush);
+        {$IFDEF CROSS_CAPACITY_TESTS}
+        if HttpClientTestCompressError then LZResult := -2;
+        {$ENDIF}
 
         // 压缩出错之后直接结束
         // 这里也可能会返回 Z_STREAM_END(1)
         // 返回 Z_STREAM_END(1) 这一次还是有数据的
         // 所以要到下次 CHUNK 函数被调用的时候再结束
-        if (LZResult < 0) then
-        begin
-          AData^ := nil;
-          ADataSize^ := 0;
-          Exit(False);
-        end;
+        if LZResult < 0 then
+          raise EStreamError.CreateFmt('HTTP 压缩失败，错误码 %d', [LZResult]);
 
         // 已压缩完成的数据大小
         LOutSize := SND_BUF_SIZE - LZStream.avail_out;
@@ -2395,11 +2476,22 @@ begin
     procedure(const AConnection: ICrossConnection; const ASuccess: Boolean)
     begin
       LBuffer := nil;
-      deflateEnd(LZStream);
-
-      if Assigned(ASendCb) then
-        ASendCb(AConnection, ASuccess);
+      if AtomicExchange(LEnded, 1) = 0 then
+      begin
+        deflateEnd(LZStream);
+        {$IFDEF CROSS_CAPACITY_TESTS}AtomicDecrement(HttpClientTestCompressors);{$ENDIF}
+      end;
+      if Assigned(ASendCb) then ASendCb(AConnection, ASuccess);
     end);
+  except
+    // 首次数据读取在实际发送前同步进行，异常时不会进入发送完成回调。
+    if AtomicExchange(LEnded, 1) = 0 then
+    begin
+      deflateEnd(LZStream);
+      {$IFDEF CROSS_CAPACITY_TESTS}AtomicDecrement(HttpClientTestCompressors);{$ENDIF}
+    end;
+    raise;
+  end;
 end;
 
 procedure TCrossHttpClientConnection.SendZCompress(const ABody: Pointer;
@@ -2808,6 +2900,14 @@ begin
     end else
       LPathStr := FRequestObj.FPathAndParams;
 
+    // 首行不经过字段编码。方法只能是 token，原样发送的目标不能含分隔符或控制字符。
+    if not TCrossHttpUtils.IsValidHeaderName(FRequestObj.FMethod) then
+      raise EConvertError.Create('Invalid HTTP request method');
+    if not FAutoUrlEncode then
+      for I := 1 to Length(LPathStr) do
+        if (LPathStr[I] <= #32) or (LPathStr[I] = #127) then
+          raise EConvertError.Create('Invalid HTTP request target');
+
     if LUseHttpForwardProxy then
     begin
       LPathStr := FRequestObj.FProtocol + '://' +
@@ -2943,6 +3043,12 @@ begin
       // 头部解码失败由 Parser 进入统一失败终态，不能继续发布空状态或部分头部。
       (FHttpParser as TCrossHttpParser).Fail(400, 'Invalid response header.');
       Exit;
+    end;
+    // 最终响应即使没有正文也必须清空借用流，1xx 临时头不接触正文流。
+    if (FResponseObj.FStatusCode >= 200) and (FResponseObj.FResponseBodyStream <> nil) then
+    begin
+      if FResponseObj.FResponseBodyStream.Size <> 0 then FResponseObj.FResponseBodyStream.Size := 0;
+      FResponseObj.FResponseBodyStream.Position := 0;
     end;
     if (FRequestObj <> nil) and (FHttpParser <> nil) then
       FHttpParser.SetNoBody(SameText(FRequestObj.FMethod, THttpMethod.HEAD)
@@ -3715,6 +3821,22 @@ begin
   inherited;
 end;
 
+procedure TCrossHttpClientSocket._ExpireQueues;
+var
+  LDocks: TArray<IServerDock>;
+  LDock: IServerDock;
+  LNow: UInt64;
+begin
+  _LockServerDock;
+  try
+    LDocks := FServerDockDict.Values.ToArray;
+  finally
+    _UnlockServerDock;
+  end;
+  LNow := TThread.GetTickCount64;
+  for LDock in LDocks do (LDock as TServerDock)._ExpireQueue(LNow);
+end;
+
 procedure TCrossHttpClientSocket.CancelAllRequests;
 var
   LServerDockArr: TArray<IServerDock>;
@@ -3774,15 +3896,12 @@ begin
 
   _LockServerDock;
   try
-    if _GetServerDock(
-      LConnObj.Protocol,
-      LConnObj.Host,
-      LConnObj.Port,
-      LServerDock) then
-      LServerDock.RemoveConnection(LConn);
+    _GetServerDock(LConnObj.Protocol, LConnObj.RawHost, LConnObj.Port, LServerDock);
   finally
     _UnlockServerDock;
   end;
+  // 移除会触发下一请求的初始化及业务回调，不能占用所有主机共享的字典锁。
+  if LServerDock <> nil then LServerDock.RemoveConnection(LConn);
 
   inherited LogicDisconnected(AConnection);
 end;
@@ -3905,14 +4024,57 @@ begin
   try FPreserveResponseEntity := AValue; finally _Unlock; end;
 end;
 
+function TCrossHttpClient.NewWithSameOptions: ICrossHttpClient;
+var
+  LNew: TCrossHttpClient;
+begin
+  // 新实例不共享活动连接或请求。私钥数组必须独立，避免旧实例销毁时被清零。
+  LNew := TCrossHttpClient.Create(FIoThreads, FMaxConnsPerServer, FCompressType);
+  Result := LNew;
+  _Lock;
+  try
+    LNew.FMaxPendingRequestsPerServer := FMaxPendingRequestsPerServer;
+    LNew.FQueueTimeout := FQueueTimeout;
+    LNew.FRequestTimeout := FRequestTimeout;
+    LNew.FConnectTimeout := FConnectTimeout;
+    LNew.FIdleout := FIdleout;
+    LNew.FMaxCompressRatio := FMaxCompressRatio;
+    LNew.FReUseConnection := FReUseConnection;
+    LNew.FAutoUrlEncode := FAutoUrlEncode;
+    LNew.FPreserveResponseEntity := FPreserveResponseEntity;
+    LNew.FResponseStorage := FResponseStorage;
+    LNew.FLocalPort := FLocalPort;
+    LNew.FVerifyPeer := FVerifyPeer;
+    LNew.FCertificate := Copy(FCertificate);
+    LNew.FPrivateKey := Copy(FPrivateKey);
+    LNew.FPrivateKeyPassword := FPrivateKeyPassword;
+    LNew.FCACertificates := Copy(FCACertificates);
+  finally
+    _Unlock;
+  end;
+end;
+
 procedure TCrossHttpClient.CancelAll;
 var
   LHttpCli: ICrossHttpClientSocket;
+  LClients: TArray<ICrossHttpClientSocket>;
 begin
-  for LHttpCli in FHttpCliArr do
-  begin
-    LHttpCli.CancelAllRequests;
-    LHttpCli.CloseAll;
+  AtomicIncrement(FCancelDepth);
+  try
+    AtomicIncrement(FCancelGeneration);
+    _Lock;
+    try
+      LClients := GetTimeoutClients;
+    finally
+      _Unlock;
+    end;
+    for LHttpCli in LClients do
+    begin
+      LHttpCli.CancelAllRequests;
+      LHttpCli.CloseAll;
+    end;
+  finally
+    AtomicDecrement(FCancelDepth);
   end;
 end;
 
@@ -3966,6 +4128,7 @@ var
   LHttpCli: ICrossHttpClientSocket;
 begin
   AtomicExchange(FClosing, 1);
+  AtomicIncrement(FCancelGeneration);
   try
     if FTimer <> nil then
     begin
@@ -4034,7 +4197,7 @@ begin
         FMaxConnsPerServer, FMaxCompressRatio, True,
         FReUseConnection, FAutoUrlEncode,
         FCompressType);
-      _ApplyTlsOptions(LHttpsCli);
+      RegisterTlsClient(LHttpsCli);
       (LHttpsCli as TObject as TCrossHttpClientSocket).SyncProxySettings(FProxySettings);
       FHttpsCli := LHttpsCli;
       FHttpCliArr := FHttpCliArr + [FHttpsCli];
@@ -4055,7 +4218,8 @@ begin
   LRequestObj := ARequest as TCrossHttpClientRequest;
   // 此入口接管完成通知；接管后的异常不再向调用方伪装成未接纳。
   try
-    if AtomicCmpExchange(FClosing, 0, 0) <> 0 then
+    LRequestObj.FCancelGeneration := AtomicCmpExchange(FCancelGeneration, 0, 0);
+    if (AtomicCmpExchange(FClosing, 0, 0) <> 0) or (AtomicCmpExchange(FCancelDepth, 0, 0) <> 0) then
     begin
       LRequestObj._ExecCallback(TCrossHttpClientResponse.Create(400, 'Request canceled'));
       Exit;
@@ -4126,12 +4290,14 @@ procedure TCrossHttpClient.DoRequestWithSend(const AMethod, AUrl: string;
   const AResponseCb: TCrossHttpResponseProc);
 var
   LRemaining: Int64;
+  LFirst: Boolean;
   LBuffer: TBytes;
   LRequest: ICrossHttpClientRequest;
   LRequestObj: TCrossHttpClientRequest;
 begin
   // Size/定位/对象构造异常发生在接管之前，此时不触发任何完成回调。
   LRemaining := 0;
+  LFirst := True;
   if ARequestBody <> nil then
   begin
     LRemaining := ARequestBody.Size;
@@ -4145,6 +4311,11 @@ begin
       LRead, LWant: Integer;
     begin
       if LRemaining = 0 then Exit(False);
+      if LFirst then
+      begin
+        LFirst := False;
+        if ARequestBody.Seek(0, soBeginning) <> 0 then raise EReadError.Create('请求正文定位失败');
+      end;
       LWant := Min(LRemaining, SND_BUF_SIZE);
       LRead := ARequestBody.Read(LBuffer[0], LWant);
       if (LRead <= 0) or (LRead > LWant) then
@@ -4211,6 +4382,7 @@ procedure TCrossHttpClient.DoRequest(const AMethod, AUrl: string;
 var
   LOffset, LCount: Int64;
   LBody: TStream;
+  LFirst: Boolean;
   LBuffer: TBytes;
 begin
   if (ARequestBody <> nil) then
@@ -4231,7 +4403,7 @@ begin
     end;
 
     LBody := ARequestBody;
-    LBody.Position := LOffset;
+    LFirst := True;
 
     SetLength(LBuffer, SND_BUF_SIZE);
   end else
@@ -4246,13 +4418,17 @@ begin
         Exit(False);
       end;
 
+      if LFirst then
+      begin
+        LFirst := False;
+        if LBody.Seek(LOffset, soBeginning) <> LOffset then raise EReadError.Create('请求正文定位失败');
+      end;
       AData^ := @LBuffer[0];
       ACount^ := LBody.Read(LBuffer[0], Min(LCount, SND_BUF_SIZE));
-
-      Result := (ACount^ > 0);
-
-      if Result then
-        Dec(LCount, ACount^);
+      if (ACount^ <= 0) or (ACount^ > Min(LCount, SND_BUF_SIZE)) then
+        raise EReadError.Create('请求正文未达到声明长度');
+      Dec(LCount, ACount^);
+      Result := True;
     end,
     AResponseStream,
     AInitProc,
@@ -4272,18 +4448,51 @@ begin
     ACallback);
 end;
 
-procedure TCrossHttpClient._ApplyTlsOptions(
-  const ACli: ICrossHttpClientSocket);
+procedure TCrossHttpClient.RegisterTlsClient(
+  const AClient: ICrossHttpClientSocket);
 var
   LCACertificate: TBytes;
 begin
   if Length(FCertificate) > 0 then
-    ACli.SetCertificate(FCertificate);
+    AClient.SetCertificate(FCertificate);
   if Length(FPrivateKey) > 0 then
-    ACli.SetPrivateKey(FPrivateKey, FPrivateKeyPassword);
+    AClient.SetPrivateKey(FPrivateKey, FPrivateKeyPassword);
   for LCACertificate in FCACertificates do
-    ACli.AddCACertificate(LCACertificate);
-  ACli.VerifyPeer := FVerifyPeer;
+    AClient.AddCACertificate(LCACertificate);
+  AClient.VerifyPeer := FVerifyPeer;
+  FTlsClients := FTlsClients + [AClient];
+end;
+
+procedure TCrossHttpClient._UpdateTlsClients(const AUpdate: TTlsClientUpdate);
+var
+  I, LLocked, LUpdated: Integer;
+begin
+  // 调用者持有管理器锁；依登记顺序取得所有配置锁，避免首次连接和多上下文更新交错。
+  LLocked := 0;
+  LUpdated := 0;
+  try
+    for I := 0 to High(FTlsClients) do
+    begin
+      (FTlsClients[I] as TCrossHttpClientSocket).BeginTlsConfigUpdate;
+      Inc(LLocked);
+    end;
+    try
+      for I := 0 to High(FTlsClients) do
+      begin
+        AUpdate(FTlsClients[I]);
+        Inc(LUpdated);
+      end;
+    except
+      // 原生上下文不支持回滚。部分成功时禁止这组上下文继续建立连接。
+      if LUpdated > 0 then
+        for I := 0 to High(FTlsClients) do
+          (FTlsClients[I] as TCrossHttpClientSocket).InvalidateTlsConfiguration;
+      raise;
+    end;
+  finally
+    for I := LLocked - 1 downto 0 do
+      (FTlsClients[I] as TCrossHttpClientSocket).EndTlsConfigUpdate;
+  end;
 end;
 
 procedure TCrossHttpClient.AddCACertificate(const ABuf: Pointer;
@@ -4299,8 +4508,8 @@ begin
 
   _Lock;
   try
-    if FHttpsCli <> nil then
-      FHttpsCli.AddCACertificate(LBytes);
+    _UpdateTlsClients(procedure(const AClient: ICrossHttpClientSocket)
+      begin AClient.AddCACertificate(LBytes); end);
     FCACertificates := FCACertificates + [LBytes];
   finally
     _Unlock;
@@ -4335,8 +4544,8 @@ begin
 
   _Lock;
   try
-    if FHttpsCli <> nil then
-      FHttpsCli.SetCertificate(LBytes);
+    _UpdateTlsClients(procedure(const AClient: ICrossHttpClientSocket)
+      begin AClient.SetCertificate(LBytes); end);
     FCertificate := LBytes;
   finally
     _Unlock;
@@ -4371,8 +4580,8 @@ begin
 
   _Lock;
   try
-    if FHttpsCli <> nil then
-      FHttpsCli.SetPrivateKey(LBytes, APassword);
+    _UpdateTlsClients(procedure(const AClient: ICrossHttpClientSocket)
+      begin AClient.SetPrivateKey(LBytes, APassword); end);
     if Length(FPrivateKey) > 0 then
       FillChar(FPrivateKey[0], Length(FPrivateKey), 0);
     FPrivateKey := LBytes;
@@ -4598,13 +4807,22 @@ var
 begin
   _Lock;
   try
-    LHttpCliArr := Copy(FHttpCliArr);
+    LHttpCliArr := GetTimeoutClients;
   finally
     _Unlock;
   end;
 
   for LHttpCli in LHttpCliArr do
+  begin
+    (LHttpCli as TCrossHttpClientSocket)._ExpireQueues;
     _Proc(LHttpCli);
+  end;
+end;
+
+function TCrossHttpClient.GetTimeoutClients: TArray<ICrossHttpClientSocket>;
+begin
+  // _ProcTimeout 已持有管理器锁，返回快照后才扫描连接。
+  Result := Copy(FHttpCliArr);
 end;
 
 procedure TCrossHttpClient._Unlock;
@@ -4643,7 +4861,7 @@ begin
   if LIsGetReq then
   begin
     if (LReqStr <> '') then
-      LUrl := LUrl + '?' + LReqStr;
+      LUrl := TCrossHttpUtils.AppendQuery(LUrl, LReqStr);
   end else
   begin
     LReqBytes := TEncoding.UTF8.GetBytes(LReqStr)
@@ -4817,8 +5035,8 @@ begin
     if AValue and (Length(FCACertificates) = 0) then
       raise ECrossHttpClient.Create(
         'At least one CA certificate is required before enabling peer verification.');
-    if FHttpsCli <> nil then
-      FHttpsCli.VerifyPeer := AValue;
+    _UpdateTlsClients(procedure(const AClient: ICrossHttpClientSocket)
+      begin AClient.VerifyPeer := AValue; end);
     FVerifyPeer := AValue;
   finally
     _Unlock;
@@ -4881,8 +5099,8 @@ begin
   // 调用方不再需要单独维护 FConnCount (与 RemoveConnection 对称)
   _Lock;
   try
-    Inc(FConnCount);
     FConnections.Add(AConnection);
+    Inc(FConnCount);
   finally
     _Unlock;
   end;
@@ -4898,6 +5116,7 @@ begin
   try
     LRequestArr := FRequestQueue.ToArray;
     FRequestQueue.Clear;
+    FNextQueueDeadline := 0;
   finally
     _Unlock;
   end;
@@ -4959,7 +5178,7 @@ begin
   LRequest := ARequest;
   LSelf := Self;
   LRequestObj := ARequest as TCrossHttpClientRequest;
-  if _IsClosing then
+  if _Canceled(LRequestObj) then
   begin
     try AHttpConn.Close; finally _CancelRequest(LRequestObj); end;
     Exit;
@@ -4991,20 +5210,36 @@ var
   LNewHttpConn: ICrossHttpClientConnection;
   LNewHttpConnObj: TCrossHttpClientConnection;
 begin
-  if _IsClosing then
+  LNewHttpConn := nil;
+  // 与断开查找使用同一把字典锁；建连预留转为活动连接必须在同一临界区完成。
+  FClientSocket._LockServerDock;
+  try
+    _Lock;
+    try
+      Dec(FConnectingCount);
+      if not _Canceled(ARequest as TCrossHttpClientRequest) and not AConnection.IsClosed then
+      begin
+        LNewHttpConn := AConnection as ICrossHttpClientConnection;
+        LNewHttpConnObj := LNewHttpConn as TCrossHttpClientConnection;
+        LNewHttpConnObj.FProtocol := AProtocol;
+        LNewHttpConnObj.FRawHost := ARawHost;
+        LNewHttpConnObj.FHost := AHost;
+        LNewHttpConnObj.FPort := APort;
+        AddConnection(LNewHttpConn);
+      end;
+    finally
+      _Unlock;
+    end;
+  finally
+    FClientSocket._UnlockServerDock;
+  end;
+  if LNewHttpConn = nil then
   begin
     try AConnection.Close;
     finally _CancelRequest(ARequest as TCrossHttpClientRequest); end;
+    ALSelf.ProcNext;
     Exit;
   end;
-  LNewHttpConn := AConnection as ICrossHttpClientConnection;
-  LNewHttpConnObj := LNewHttpConn as TCrossHttpClientConnection;
-  LNewHttpConnObj.FProtocol := AProtocol;
-  LNewHttpConnObj.FRawHost := ARawHost;
-  LNewHttpConnObj.FHost := AHost;
-  LNewHttpConnObj.FPort := APort;
-
-  ALSelf.AddConnection(LNewHttpConn);
   _DoRequestOn(LNewHttpConn, ARequest);
 end;
 
@@ -5037,6 +5272,48 @@ function TServerDock._IsClosing: Boolean;
 begin
   Result := (FClientSocket <> nil)
     and (AtomicCmpExchange(FClientSocket.FHttpClient.FClosing, 0, 0) <> 0);
+end;
+
+function TServerDock._Canceled(const ARequest: TCrossHttpClientRequest): Boolean;
+begin
+  Result := _IsClosing or (ARequest.FCancelGeneration <>
+    AtomicCmpExchange(FClientSocket.FHttpClient.FCancelGeneration, 0, 0));
+end;
+
+procedure TServerDock._ExpireQueue(const ANow: UInt64);
+var
+  LExpired: TArray<ICrossHttpClientRequest>;
+  LRequest: ICrossHttpClientRequest;
+  LDeadline: UInt64;
+  I, LCount: Integer;
+begin
+  LCount := 0;
+  _Lock;
+  try
+    if (FNextQueueDeadline = 0) or (ANow < FNextQueueDeadline) then Exit;
+    SetLength(LExpired, FRequestQueue.Count);
+    FNextQueueDeadline := 0;
+    for I := 1 to FRequestQueue.Count do
+    begin
+      LRequest := FRequestQueue.Dequeue;
+      LDeadline := (LRequest as TCrossHttpClientRequest).FQueueDeadline;
+      if (LDeadline <> 0) and (ANow >= LDeadline) then
+      begin
+        LExpired[LCount] := LRequest;
+        Inc(LCount);
+      end else
+      begin
+        FRequestQueue.Enqueue(LRequest);
+        if (LDeadline > 0) and ((FNextQueueDeadline = 0) or (LDeadline < FNextQueueDeadline)) then
+          FNextQueueDeadline := LDeadline;
+      end;
+    end;
+  finally
+    _Unlock;
+  end;
+  for I := 0 to LCount - 1 do
+    (LExpired[I] as TCrossHttpClientRequest)._ExecCallback(
+      TCrossHttpClientResponse.Create(408, 'Client queue timeout'));
 end;
 
 procedure TServerDock._CancelRequest(const ARequest: TCrossHttpClientRequest);
@@ -5108,10 +5385,13 @@ var
   LProtocol, LRawHost, LHost: string;
   LPort, LLocalPort, LPhysicalPort: Word;
   LPhysicalHost: string;
+  LConnect, LCancel, LExpired: Boolean;
+  LConnectDone: Integer;
+  LConnectCb: TCrossConnectionCallback;
 begin
   LRequest := ARequest;
   LRequestObj := LRequest as TCrossHttpClientRequest;
-  if _IsClosing then
+  if _Canceled(LRequestObj) then
   begin
     _CancelRequest(LRequestObj);
     Exit;
@@ -5127,9 +5407,41 @@ begin
   end;
   LIdleHttpConn := nil;
 
-  // 优先使用空闲连接
-  if FClientSocket.FReUseConnection then
-    LIdleHttpConn := GetIdleConnection;
+  {$IFDEF CROSS_CAPACITY_TESTS}
+  if (FClientSocket.FMaxConnsPerServer > 0) and
+    (FConnCount + FConnectingCount >= FClientSocket.FMaxConnsPerServer) then
+    _ClientAdmissionTest('before-push', ARequest);
+  {$ENDIF}
+  // 归还连接与认领空闲连接、预留新连接、入队必须互斥，避免错过最后一次唤醒。
+  LConnect := False;
+  _Lock;
+  try
+    LCancel := _Canceled(LRequestObj);
+    LExpired := (LRequestObj.FQueueDeadline <> 0) and
+      (TThread.GetTickCount64 >= LRequestObj.FQueueDeadline);
+    if not LCancel and not LExpired then
+    begin
+      if FClientSocket.FReUseConnection then LIdleHttpConn := GetIdleConnection;
+      if LIdleHttpConn = nil then
+      begin
+        LConnect := _TryBeginConnect;
+        if not LConnect then PushRequest(LRequest);
+      end;
+    end;
+  finally
+    _Unlock;
+  end;
+  if LCancel then
+  begin
+    _CancelRequest(LRequestObj);
+    Exit;
+  end;
+  if LExpired then
+  begin
+    LRequestObj._ExecCallback(TCrossHttpClientResponse.Create(408, 'Client queue timeout'));
+    ProcNext;
+    Exit;
+  end;
 
   // 有空闲连接, 使用空闲连接处理请求
   if (LIdleHttpConn <> nil) then
@@ -5154,7 +5466,7 @@ begin
 
   // 没有空闲连接并且连接数未超过限定
   // 建立新连接
-  if _TryBeginConnect then
+  if LConnect then
   begin
     // 显式升级 Self 为 IServerDock 接口引用, 由闭包捕获
     // → 引用计数保证 TServerDock 对象在异步回调触发时仍存活, 回调可直接调用成员方法
@@ -5175,19 +5487,21 @@ begin
       LPhysicalHost := LClientSocket.FProxySettings.Host;
       LPhysicalPort := LClientSocket.FProxySettings.Port;
     end;
+    LConnectDone := 0;
 
     try
-      LClientSocket.ConnectTarget(LPhysicalHost, LPhysicalPort, LLocalPort,
-        LHost, LPort,
-        procedure(const AConnection: ICrossConnection; const ASuccess: Boolean)
+      LConnectCb := procedure(const AConnection: ICrossConnection; const ASuccess: Boolean)
       begin
+        if AtomicExchange(LConnectDone, 1) <> 0 then Exit;
         try
-          _EndConnect;
           try
             if ASuccess then
               _HandleConnectSuccess(AConnection, LRequest, LSelf, LProtocol, LRawHost, LHost, LPort)
             else
+            begin
+              _EndConnect;
               _HandleConnectFailure(AConnection, LRequestObj, LSelf);
+            end;
           except
             on E: Exception do
             begin
@@ -5199,10 +5513,22 @@ begin
           LSelf := nil;
           LRequest := nil;
         end;
-      end);
+      end;
+      {$IFDEF CROSS_CAPACITY_TESTS}
+      if Assigned(HttpClientTestConnect) then
+        HttpClientTestConnect(LConnectCb)
+      else
+      {$ENDIF}
+      if _Canceled(LRequestObj) then
+        LConnectCb(nil, False)
+      else
+        LClientSocket.ConnectTarget(LPhysicalHost, LPhysicalPort, LLocalPort,
+          LHost, LPort, LConnectCb);
     except
       on E: Exception do
       begin
+        // 底层建连异常可能已经回调失败，预留名额只归还一次。
+        if AtomicExchange(LConnectDone, 1) <> 0 then Exit;
         _EndConnect;
         LSelf := nil;
         LRequestObj._ExecCallback(TCrossHttpClientResponse.Create(400, 'Connect failed: ' + E.Message));
@@ -5213,9 +5539,6 @@ begin
     Exit;
   end;
 
-  // 没有空闲连接并且连接数已达限定值
-  // 将请求放入队列
-  PushRequest(LRequest);
 end;
 
 function TServerDock.GetConnsCount: Integer;
@@ -5278,25 +5601,43 @@ procedure TServerDock.ProcNext;
 var
   LRequest: ICrossHttpClientRequest;
 begin
-  if not PopRequest(LRequest) then Exit;
-  {$IFDEF CROSS_CAPACITY_TESTS}_ClientAdmissionTest('after-pop', LRequest);{$ENDIF}
-
-  DoRequest(LRequest);
+  // 同步连接失败、已过期请求可能再次唤醒本池，按次数迭代推进，避免递归增长。
+  if AtomicIncrement(FDispatchCount) <> 1 then Exit;
+  repeat
+    try
+      if PopRequest(LRequest) then
+      begin
+        {$IFDEF CROSS_CAPACITY_TESTS}_ClientAdmissionTest('after-pop', LRequest);{$ENDIF}
+        DoRequest(LRequest);
+      end;
+    except
+      on E: Exception do
+      begin
+        if LRequest <> nil then _CancelRequest(LRequest as TCrossHttpClientRequest);
+        _LogException('HTTP dispatch failed', E);
+      end;
+    end;
+  until AtomicDecrement(FDispatchCount) = 0;
 end;
 
 procedure TServerDock.PushRequest(const ARequest: ICrossHttpClientRequest);
 var
-  LCancel: Boolean;
+  LRequest: TCrossHttpClientRequest;
+  LTimeout: Integer;
 begin
-  {$IFDEF CROSS_CAPACITY_TESTS}_ClientAdmissionTest('before-push', ARequest);{$ENDIF}
+  LRequest := ARequest as TCrossHttpClientRequest;
   _Lock;
   try
-    LCancel := _IsClosing;
-    if not LCancel then FRequestQueue.Enqueue(ARequest);
+    LTimeout := FClientSocket.FHttpClient.FQueueTimeout;
+    if (LRequest.FQueueDeadline = 0) and (LTimeout > 0) then
+      LRequest.FQueueDeadline := TThread.GetTickCount64 + UInt64(LTimeout) * 1000;
+    if (LRequest.FQueueDeadline > 0) and
+      ((FNextQueueDeadline = 0) or (LRequest.FQueueDeadline < FNextQueueDeadline)) then
+      FNextQueueDeadline := LRequest.FQueueDeadline;
+    FRequestQueue.Enqueue(ARequest);
   finally
     _Unlock;
   end;
-  if LCancel then _CancelRequest(ARequest as TCrossHttpClientRequest);
 end;
 
 procedure TServerDock.RemoveConnection(
@@ -5306,8 +5647,8 @@ var
 begin
   _Lock;
   try
+    if FConnections.Remove(AConnection) < 0 then Exit;
     Dec(FConnCount);
-    FConnections.Remove(AConnection);
 
     // 连接被移除后, 只要队列里还有积压请求就推进 (防御性加固).
     // 原逻辑用 (GetRequestStatus = rsIdle) 判断, 但连接已在被移除, 此判断意义不明,

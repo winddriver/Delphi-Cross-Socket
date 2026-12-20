@@ -71,7 +71,17 @@ try:
         s.sendall(frame(8))
         assert recv_frame(s)==(8,b'',False)
         assert s.recv(1)==b''
-    bad=[(frame(1,b'A',masked=False),1002),(frame(1,b'\xc0\x80'),1007),(frame(9,b'x',False),1002),(frame(0,b'A'),1002),(frame(8,b'\x03\xed'),1002),(frame(1,b'A',False)+frame(2,b'B'),1002)]
+    # 默认兼容：无 mask 的认证消息可与握手合并，分片和控制帧也能正常处理。
+    auth=b'{"auth":"test-token"}'
+    with connect(port, frame(1,auth,masked=False)) as s:
+        assert recv_frame(s)==(2,auth,False)
+        s.sendall(frame(1,b'A',False,False)+frame(9,b'x',masked=False)+frame(0,b'B',masked=False))
+        assert recv_frame(s)==(10,b'x',False)
+        assert recv_frame(s)==(2,b'AB',False)
+        s.sendall(frame(8,masked=False))
+        assert recv_frame(s)==(8,b'',False)
+        assert s.recv(1)==b''
+    bad=[(frame(1,b'\xc0\x80',masked=False),1007),(frame(1,b'\xc0\x80'),1007),(frame(9,b'x',False),1002),(frame(0,b'A'),1002),(frame(8,b'\x03\xed'),1002),(frame(1,b'A',False)+frame(2,b'B'),1002)]
     for data,code in bad:
         with connect(port) as s:
             s.sendall(data);op,payload,mask=recv_frame(s)
@@ -81,11 +91,28 @@ try:
     with connect(port) as s:
         s.sendall(bytes([0x82,0xff])+struct.pack('!Q',2*1024*1024)+b'abcd')
         op,data,mask=recv_frame(s);assert op==8 and data[:2]==struct.pack('!H',1009)
-    print('Native server loopback: 9 scenarios passed')
+    print('Native server loopback: 10 scenarios passed')
 finally:
     try:p.communicate('\n',timeout=5)
     except subprocess.TimeoutExpired:p.kill();p.communicate()
     assert p.returncode==0,p.returncode
+
+for mode in ('strict-constructor','strict-property'):
+    p=launch('server',mode)
+    try:
+        port=read_ready(p)
+        with connect(port) as s:
+            s.sendall(frame(1,b'masked'))
+            assert recv_frame(s)==(2,b'masked',False)
+            s.sendall(frame(1,b'{"auth":"test-token"}',masked=False))
+            op,payload,mask=recv_frame(s)
+            assert (op,mask,struct.unpack('!H',payload[:2])[0])==(8,False,1002)
+            assert s.recv(1)==b''
+    finally:
+        try:p.communicate('\n',timeout=5)
+        except subprocess.TimeoutExpired:p.kill();p.communicate()
+        assert p.returncode==0,p.returncode
+print('Strict server loopback: 2 scenarios passed')
 
 for mode in ('peer','local','invalid','coalesced'):
     with socket.socket() as listener:

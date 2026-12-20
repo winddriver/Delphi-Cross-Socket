@@ -79,8 +79,11 @@ type
     FEpLock: ILock;
     FOpCode: Integer;
     FInPending, FOutPending: Integer;
+    FReadEnded: Boolean;
+    FNotifyingWrites: Integer;
 
     function _UpdateIoEvent(const AIoEvents: TIoEvents; out ACloseRequired: Boolean): Boolean;
+    procedure _Rearm(out ACloseRequired: Boolean);
     procedure _ClearSendQueue;
 
     // 为了减少死锁的可能, 不使用父类的 _Lock/_Unlock
@@ -324,7 +327,7 @@ begin
 
   LEvent.Events := 0;
 
-  if (ieRead in AIoEvents) and (AtomicCmpExchange(FInPending, 0, 0) = 0) then
+  if (ieRead in AIoEvents) and not FReadEnded and (AtomicCmpExchange(FInPending, 0, 0) = 0) then
     LEvent.Events := LEvent.Events or EPOLLIN;
 
   if (ieWrite in AIoEvents) and (AtomicCmpExchange(FOutPending, 0, 0) = 0) then
@@ -344,6 +347,31 @@ begin
     _LogLastOsError('connection epoll_ctl, %s, events=0x%.8x',
       [Self.DebugInfo, LEvent.Events]);
   end;
+end;
+
+procedure TEpollConnection._Rearm(out ACloseRequired: Boolean);
+var
+  LReadComplete: Boolean;
+begin
+  LReadComplete := False;
+  // EPOLL_CTL_MOD 会替换整个掩码，接入回调可能已将欢迎消息入队。
+  _EpLock;
+  try
+    if FSendQueue.Count > 0 then
+      _UpdateIoEvent([ieRead, ieWrite], ACloseRequired)
+    else if FReadEnded then
+    begin
+      ACloseRequired := False;
+      LReadComplete := (AtomicCmpExchange(FInPending, 0, 0) = 0)
+        and (AtomicCmpExchange(FOutPending, 0, 0) = 0)
+        and (AtomicCmpExchange(FNotifyingWrites, 0, 0) = 0);
+    end else
+      _UpdateIoEvent([ieRead], ACloseRequired);
+  finally
+    _EpUnlock;
+  end;
+  // 保留半关闭的延迟收尾顺序，待所有已接纳的发送及回调排空。
+  if LReadComplete then _CloseAfterEOF;
 end;
 
 { TEpollCrossSocket }
@@ -423,9 +451,7 @@ begin
       if LConnection.IsClosed then Continue;
       TriggerConnected(LConnection);
       LEpConnection := LConnection as TEpollConnection;
-      LEpConnection._EpLock;
-      try LEpConnection._UpdateIoEvent([ieRead], LCloseRequired);
-      finally LEpConnection._EpUnlock; end;
+      LEpConnection._Rearm(LCloseRequired);
       if LCloseRequired then _CloseCrossData(LConnection);
     except
       on E: Exception do
@@ -466,17 +492,21 @@ begin
   LConnection := AConnection;
   LEpConnection := LConnection as TEpollConnection;
 
-  AtomicIncrement(LEpConnection.FInPending);
+  if AtomicCmpExchange(LEpConnection.FInPending, 1, 0) <> 0 then Exit;
   try
     while True do
     begin
       LRcvd := TSocketAPI.Recv(LConnection.Socket, FRecvBuf[0], RCV_BUF_SIZE);
 
-      // 对方主动断开连接
+      // 对方不再写入，仍可接收回包。由 _Rearm 在排队数据及其完成回调结束后关闭。
       if (LRcvd = 0) then
       begin
-        _Log('Recv=0(Close), %s', [LConnection.DebugInfo]);
-        LConnection.Close;
+        LEpConnection._EpLock;
+        try
+          LEpConnection.FReadEnded := True;
+        finally
+          LEpConnection._EpUnlock;
+        end;
         Break;
       end;
 
@@ -600,20 +630,26 @@ begin
         Inc(LSendItem.Data, LSent);
       end;
     end;
+    if LCallbackCount > 0 then AtomicIncrement(LEpConnection.FNotifyingWrites);
   finally
     LEpConnection._EpUnlock;
     AtomicDecrement(LEpConnection.FOutPending);
   end;
 
   // 关闭和回调均在发送队列锁外，单个回调异常不能跳过其余通知。
-  if LSendFailed then _CloseCrossData(LConnection);
-  for I := 0 to LCallbackCount - 1 do
-  begin
-    LSendCb := LSendCbArr[I];
-    if not _CallConnectionCallback(LSendCb, LConnection, True) then
-      LCallbackFailed := True;
+  try
+    if LSendFailed then _CloseCrossData(LConnection);
+    for I := 0 to LCallbackCount - 1 do
+    begin
+      LSendCb := LSendCbArr[I];
+      if not _CallConnectionCallback(LSendCb, LConnection, True) then
+        LCallbackFailed := True;
+    end;
+    if LCallbackFailed then _CloseCrossData(LConnection);
+  finally
+    // 流式发送可在成功回调里追加下一块，期间暂时空队列不能关闭连接。
+    if LCallbackCount > 0 then AtomicDecrement(LEpConnection.FNotifyingWrites);
   end;
-  if LCallbackFailed then _CloseCrossData(LConnection);
 end;
 
 procedure TEpollCrossSocket._OpenIdleHandle;
@@ -1004,7 +1040,6 @@ var
   LEpConnection: TEpollConnection;
   LCloseRequired, LRearmed: Boolean;
   LListenError: Integer;
-  LIoEvents: TIoEvents;
 begin
   // 被系统信号打断或者出错会返回-1, 具体需要根据错误代码判断
   LRet := epoll_wait(FEpollHandle, @FEventList[0], MAX_EVENT_COUNT, -1);
@@ -1108,7 +1143,11 @@ begin
           // the peer sent before closing are lost.
           if (LEvent.Events and EPOLLIN <> 0) then
             _HandleRead(LConnection);
-          LConnection.Close;
+          LEpConnection := LConnection as TEpollConnection;
+          if (LEvent.Events and EPOLLERR = 0) and LEpConnection.FReadEnded then
+            LEpConnection._CloseAfterEOF
+          else
+            LConnection.Close;
           Continue;
         end;
 
@@ -1129,16 +1168,7 @@ begin
         if not LConnection.IsClosed then
         begin
           LEpConnection := LConnection as TEpollConnection;
-          LEpConnection._EpLock;
-          try
-            if (LEpConnection.FSendQueue.Count > 0) then
-              LIoEvents := [ieRead, ieWrite]
-            else
-              LIoEvents := [ieRead];
-            LEpConnection._UpdateIoEvent(LIoEvents, LCloseRequired);
-          finally
-            LEpConnection._EpUnlock;
-          end;
+          LEpConnection._Rearm(LCloseRequired);
           if LCloseRequired then _CloseCrossData(LConnection);
         end;
       end;

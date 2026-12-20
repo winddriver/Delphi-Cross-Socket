@@ -9,8 +9,9 @@ from pathlib import Path
 
 CASES = ["batch", "accept", "sent-event", "send-callback", "pending-send", "cancel-sends", "cancel-error", "stop", "connect-callback", "connect-race", "send-close-race", "closed-state", "closed-send", "early-failure"]
 CASES += ["listen-dns", "listen-socket", "listen-bind", "listen-listen", "listen-register", "listen-callback", "listen-register-callback"]
+CASES.extend(["send-slices", "stream-reads"])
 if sys.platform.startswith("linux"):
-    CASES.append("register-failure")
+    CASES.extend(["register-failure", "welcome", "half-close", "half-close-chain"])
 
 
 def receive_closed(connection):
@@ -77,7 +78,7 @@ def run(executable, case):
 
     error = ""
     try:
-        if case in ("connect-race", "send-close-race", "closed-state", "closed-send", "early-failure"):
+        if case in ("connect-race", "send-close-race", "closed-state", "closed-send", "early-failure", "send-slices", "stream-reads"):
             process.wait(timeout=15)
         elif case == "connect-callback":
             peer, _ = listener.accept()
@@ -106,6 +107,19 @@ def run(executable, case):
                 good = connect(port)
                 ping(good)
                 receive_closed(bad)
+            elif case == "welcome":
+                peer = connect(port)
+                assert peer.recv(1) == b"W", "server greeting was not delivered"
+                ping(peer)
+            elif case in ("half-close", "half-close-chain"):
+                blocker, peer = connect(port), connect(port)
+                blocker.sendall(b"B")
+                wait("BLOCKED")
+                peer.sendall(b"G" if case == "half-close" else b"S")
+                peer.shutdown(socket.SHUT_WR)
+                command("release")
+                expected = b"G" if case == "half-close" else b"A" * (256 * 1024) + b"Z"
+                assert receive_closed(peer) == expected, "peer EOF discarded queued response"
             elif case in ("sent-event", "send-callback"):
                 bad, good = connect(port), connect(port)
                 bad.sendall(b"S")

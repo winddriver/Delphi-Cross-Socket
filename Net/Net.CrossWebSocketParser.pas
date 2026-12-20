@@ -99,6 +99,7 @@ type
     FStopped: Boolean;
     FErrorCode: Word;
     FRole: TWsParserRole;
+    FAllowUnmaskedFrames: Boolean;
     FAllowedRsvBits: Byte;
     FCheckTextUtf8: Boolean;
     FMaxMessageSize: UInt64;
@@ -126,7 +127,8 @@ type
     function IsValidCloseCode(const ACode: Word): Boolean; virtual;
   public
     constructor Create(const AOnCommand: TWsOnCommand;
-      const AOnMessage: TWsOnMessage; const AWsOnFailed: TWsOnFailed);
+      const AOnMessage: TWsOnMessage; const AWsOnFailed: TWsOnFailed;
+      const AAllowUnmaskedFrames: Boolean = True);
     destructor Destroy; override;
     procedure Decode(var ABuf: Pointer; var ALen: Integer);
     // 外部取消不触发协议失败回调。
@@ -144,8 +146,10 @@ type
     class function MakeSecWebSocketAccept(const ASecWebSocketKey: string): string; static;
 
     // 开始接收前配置。独立解析器默认保留原有掩码、扩展及文本策略；
-    // 标准客户端/服务端显式开启严格校验。允许 RSV 不代表已经实现扩展解码。
+    // 标准客户端/服务端显式配置角色。允许 RSV 不代表已经实现扩展解码。
     property Role: TWsParserRole read FRole write FRole;
+    // 仅服务端角色生效，默认 True；False 要求客户端每帧带 mask。
+    property AllowUnmaskedFrames: Boolean read FAllowUnmaskedFrames write FAllowUnmaskedFrames;
     property AllowedRsvBits: Byte read FAllowedRsvBits write FAllowedRsvBits;
     property CheckTextUtf8: Boolean read FCheckTextUtf8 write FCheckTextUtf8;
     // 0 不增加应用限制，仍检查平台容量及整数溢出。
@@ -164,13 +168,15 @@ var
 implementation
 
 constructor TCrossWebSocketParser.Create(const AOnCommand: TWsOnCommand;
-  const AOnMessage: TWsOnMessage; const AWsOnFailed: TWsOnFailed);
+  const AOnMessage: TWsOnMessage; const AWsOnFailed: TWsOnFailed;
+  const AAllowUnmaskedFrames: Boolean);
 begin
   inherited Create;
   FOnCommand := AOnCommand;
   FOnMessage := AOnMessage;
   FWsOnFailed := AWsOnFailed;
   FRole := wprAny;
+  FAllowUnmaskedFrames := AAllowUnmaskedFrames;
   FAllowedRsvBits := $70;
   FWsMessageBody := TMemoryStream.Create;
   _ResetRequest;
@@ -274,7 +280,7 @@ begin
     Exit(_Fail(1002));
   case FRole of
     wprClient: if FFrameMasked then Exit(_Fail(1002));
-    wprServer: if not FFrameMasked then Exit(_Fail(1002));
+    wprServer: if not FFrameMasked and not FAllowUnmaskedFrames then Exit(_Fail(1002));
   end;
   if FFrameOpCode >= WS_OP_CLOSE then
   begin

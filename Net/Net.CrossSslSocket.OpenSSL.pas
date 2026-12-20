@@ -100,7 +100,7 @@ type
     FCipherSending, FCipherPumping, FCipherClosed: Boolean;
     FReceivedData: TReceivedQueue;
     FDeliveringData, FConnectedPublished: Boolean;
-    FTlsEnded: Boolean;
+    FTlsEnded, FPeerCloseNotify: Boolean;
     FTerminalData: TBytes;
     FFatalLog: string;
     FQueueLimits: TCrossSslQueueLimits;
@@ -1823,6 +1823,7 @@ procedure TCrossOpenSslConnection._SetTlsEndedLocked(const AReplyClose: Boolean)
 begin
   if FTlsEnded then Exit;
   FTlsEnded := True;
+  FPeerCloseNotify := AReplyClose;
   // 仅正常 close_notify 可回送关闭通知；fatal 后不能再调用 SSL_shutdown。
   if AReplyClose then
   begin
@@ -1889,7 +1890,10 @@ begin
     if LSend then _SendCipherItem(LItem);
   finally
     // 在途 alert/数据仍由物理完成闭包保活；此处只取消未提交项。
-    _CloseCrossData(LConnection);
+    if FPeerCloseNotify then
+      _CloseAfterEOF(True)
+    else
+      _CloseCrossData(LConnection);
   end;
 end;
 
