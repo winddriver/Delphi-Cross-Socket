@@ -2919,7 +2919,8 @@ function THttpMultiPartFormData.Decode(const ABuf: Pointer; ALen: Integer; out A
     const AHeader: Pointer; const AHeaderSize: Integer): Boolean;
   var
     LFieldHeader: THttpHeader;
-    LContentDisposition: string;
+    LContentDisposition, LMediaType: string;
+    LHasFileName: Boolean;
     LRegEx: IRegEx;
   begin
     Result := False;
@@ -2941,25 +2942,28 @@ function THttpMultiPartFormData.Decode(const ABuf: Pointer; ALen: Integer; out A
       if LRegEx.Match then
         AFormField.FName := LRegEx.Groups[1];
 
-      // 使用 Content-Type 来判断是否需要按文件保存更为准确
-      // 前端通过流的方式提交, 可能不会传递 filename 属性,
-      // 这种情况收到的 AHeader 是这样的:
-      //   Content-Disposition: form-data; name="test_content"
-      //   Content-Type: application/octet-stream
-      // 这种数据也可以当成文件来储存, 随机给它分配一个文件名即可
-      // 而普通的文本数据是不会有 Content-Type 的：
-      //   Content-Disposition: form-data; name="test_text"
-      if (AFormField.FContentType <> '') then
+      // 文件可省略 Content-Type，文本也可显式指定 text/plain 和 charset。
+      // 无文件名的二进制流及其它原有媒体类型继续走文件存储。
+      LRegEx := TRegEx.Create('\bfilename\s*=\s*"([^"]*)"\s*(?=;|$)');
+      LRegEx.Subject := LContentDisposition;
+      LRegEx.StartPos := 1;
+      LRegEx.Options := [TRegExOption.roIgnoreCase];
+      LHasFileName := LRegEx.Match;
+      if not LHasFileName and (Pos('filename', LowerCase(LContentDisposition)) > 0) then
       begin
-        // filename仍独立查找，不合并两条正则，以免改变重复属性/异常引号的既有结果。
-        LRegEx := TRegEx.Create('\bfilename="(.*?)"(?=;|$)');
+        LRegEx := TRegEx.Create('\bfilename\s*=\s*([^";\s]+)\s*(?=;|$)');
         LRegEx.Subject := LContentDisposition;
         LRegEx.StartPos := 1;
         LRegEx.Options := [TRegExOption.roIgnoreCase];
-        // 带 filename 属性的头:
-        //   Content-Disposition: form-data; name="content"; filename="test.json"
-        //   Content-Type: application/json
-        if LRegEx.Match then
+        LHasFileName := LRegEx.Match;
+      end;
+      LMediaType := AFormField.FContentType;
+      if Pos(';', LMediaType) > 0 then
+        SetLength(LMediaType, Pos(';', LMediaType) - 1);
+      LMediaType := Trim(LMediaType);
+      if LHasFileName or ((LMediaType <> '') and not SameText(LMediaType, 'text/plain')) then
+      begin
+        if LHasFileName then
         begin
           AFormField.FFileName := TPathUtils.GetFileName(LRegEx.Groups[1]);
           AFormField.FFilePath := TPathUtils.Combine(FStoragePath,
