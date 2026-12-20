@@ -469,6 +469,8 @@ const
   X509_VERSION_2  = 1;
   X509_VERSION_3  = 2;
 
+  X509_V_OK       = 0;   // SSL_get_verify_result: certificate chain verified
+
   X509_R_CERT_ALREADY_IN_HASH_TABLE = 101;
   ERR_LIB_X509 = 11;
 
@@ -1166,6 +1168,7 @@ var
   SSL_write: function(s: PSSL; const buf: Pointer; num: Integer): Integer; cdecl;
   SSL_pending: function(s: PSSL): Integer; cdecl;
   SSL_is_init_finished: function (s: PSSL): Integer; cdecl;
+  SSL_get_verify_result: function(const ssl: PSSL): LongInt; cdecl;
 
   {$ENDREGION}
 
@@ -1590,6 +1593,8 @@ function SSL_pending(s: PSSL): Integer; cdecl;
   external {$IFDEF __STATIC_WITH_EXTERNAL__}LIBSSL_NAME{$ENDIF} name 'SSL_pending';
 function SSL_is_init_finished(s: PSSL): Integer; cdecl;
   external {$IFDEF __STATIC_WITH_EXTERNAL__}LIBSSL_NAME{$ENDIF} name 'SSL_is_init_finished';
+function SSL_get_verify_result(const ssl: PSSL): LongInt; cdecl;
+  external {$IFDEF __STATIC_WITH_EXTERNAL__}LIBSSL_NAME{$ENDIF} name 'SSL_get_verify_result';
 {$ENDREGION}
 
 {$ENDIF __SSL_STATIC__}
@@ -3987,6 +3992,7 @@ begin
     @SSL_write := GetSslLibProc(FSslLibHandle, 'SSL_write');
     @SSL_pending := GetSslLibProc(FSslLibHandle, 'SSL_pending');
     @SSL_is_init_finished := GetSslLibProc(FSslLibHandle, 'SSL_is_init_finished');
+    @SSL_get_verify_result := GetSslLibProc(FSslLibHandle, 'SSL_get_verify_result');
   end;
   {$ENDIF}
 end;
@@ -4267,6 +4273,7 @@ begin
   @SSL_write := nil;
   @SSL_pending := nil;
   @SSL_is_init_finished := nil;
+  @SSL_get_verify_result := nil;
   @RSA_pkey_ctx_ctrl_legacy := nil;
   {$ENDIF}
 end;
