@@ -350,21 +350,28 @@ begin
 end;
 
 procedure TEpollConnection._Rearm(out ACloseRequired: Boolean);
+var
+  LReadComplete: Boolean;
 begin
+  LReadComplete := False;
   // EPOLL_CTL_MOD 会替换整个掩码，接入回调可能已将欢迎消息入队。
   _EpLock;
   try
     if FSendQueue.Count > 0 then
       _UpdateIoEvent([ieRead, ieWrite], ACloseRequired)
     else if FReadEnded then
-      ACloseRequired := (AtomicCmpExchange(FInPending, 0, 0) = 0)
+    begin
+      ACloseRequired := False;
+      LReadComplete := (AtomicCmpExchange(FInPending, 0, 0) = 0)
         and (AtomicCmpExchange(FOutPending, 0, 0) = 0)
-        and (AtomicCmpExchange(FNotifyingWrites, 0, 0) = 0)
-    else
+        and (AtomicCmpExchange(FNotifyingWrites, 0, 0) = 0);
+    end else
       _UpdateIoEvent([ieRead], ACloseRequired);
   finally
     _EpUnlock;
   end;
+  // 保留半关闭的延迟收尾顺序，待所有已接纳的发送及回调排空。
+  if LReadComplete then _CloseAfterEOF;
 end;
 
 { TEpollCrossSocket }
@@ -1136,7 +1143,11 @@ begin
           // the peer sent before closing are lost.
           if (LEvent.Events and EPOLLIN <> 0) then
             _HandleRead(LConnection);
-          LConnection.Close;
+          LEpConnection := LConnection as TEpollConnection;
+          if (LEvent.Events and EPOLLERR = 0) and LEpConnection.FReadEnded then
+            LEpConnection._CloseAfterEOF
+          else
+            LConnection.Close;
           Continue;
         end;
 

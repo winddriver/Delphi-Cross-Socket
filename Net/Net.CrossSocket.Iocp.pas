@@ -381,7 +381,7 @@ begin
     if (LRcvd = 0) then
     begin
       _Log(Self.ClassName + '.Recv=0(Close), %s', [LConnection.DebugInfo]);
-      LConnection.Close;
+      LConnObj._CloseAfterEOF;
       Exit;
     end;
 
