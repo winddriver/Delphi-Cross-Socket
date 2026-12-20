@@ -79,6 +79,8 @@ type
     procedure _FrameSent(const ASuccess: Boolean);
     procedure _Pump;
     procedure _Abort;
+    procedure _SendStream(const AData: TStream; const AOffset, ACount: Int64;
+      const AUseRange: Boolean; const ACallback: TWsSendDone);
     procedure _RequestClose(const APayload: TBytes; const ADisconnectAfterClose: Boolean);
   public
     constructor Create(const AConnection: TCrossConnectionBase; const AIsServer: Boolean);
@@ -90,6 +92,9 @@ type
       const ACallback: TWsSendDone = nil);
     // 流为借用；调用方先完成范围调整和首次定位，本方法只读取指定长度。
     procedure SendStream(const AData: TStream; const ACount: Int64;
+      const ACallback: TWsSendDone = nil);
+    // 流借用至回调，按范围发送时只在该消息轮到读取时才定位。
+    procedure SendStreamRange(const AData: TStream; const AOffset, ACount: Int64;
       const ACallback: TWsSendDone = nil);
     procedure RequestClose;
     procedure ReceiveClose(const APayload: TBytes);
@@ -726,18 +731,69 @@ end;
 
 procedure TCrossWebSocketSender.SendStream(const AData: TStream;
   const ACount: Int64; const ACallback: TWsSendDone);
+begin
+  _SendStream(AData, 0, ACount, False, ACallback);
+end;
+
+// 空流或已到末尾时产生空二进制消息，不能退回到最后一字节。
+procedure AdjustStreamRange(const ASize: Int64; var AOffset, ACount: Int64);
+begin
+  if AOffset < 0 then AOffset := Max(Int64(0), ASize + AOffset);
+  if AOffset >= ASize then
+    ACount := 0
+  else
+  if (ACount <= 0) or (ACount > ASize - AOffset) then
+    ACount := ASize - AOffset;
+end;
+
+procedure TCrossWebSocketSender.SendStreamRange(const AData: TStream;
+  const AOffset, ACount: Int64; const ACallback: TWsSendDone);
 var
-  LCount: Int64;
+  LOffset, LCount: Int64;
+begin
+  // 内存流沿用调用返回前复制有效载荷的路径。
+  if AData is TCustomMemoryStream then
+  begin
+    LOffset := AOffset;
+    LCount := ACount;
+    AdjustStreamRange(AData.Size, LOffset, LCount);
+    if LCount <= High(Integer) - 14 then
+    begin
+      if LCount = 0 then
+        Send(WS_OP_BINARY, True, nil, 0, ACallback)
+      else
+        Send(WS_OP_BINARY, True, PByte(TCustomMemoryStream(AData).Memory) + NativeInt(LOffset),
+          NativeInt(LCount), ACallback);
+      Exit;
+    end;
+  end;
+  _SendStream(AData, AOffset, ACount, True, ACallback);
+end;
+
+procedure TCrossWebSocketSender._SendStream(const AData: TStream;
+  const AOffset, ACount: Int64; const AUseRange: Boolean; const ACallback: TWsSendDone);
+var
+  LOffset, LCount: Int64;
   LBody: TStream;
   LBuffer: TBytes;
+  LNeedRange: Boolean;
 begin
+  LOffset := AOffset;
   LCount := ACount;
   LBody := AData;
-  SetLength(LBuffer, TCrossConnectionBase.SND_BUF_SIZE);
+  LNeedRange := AUseRange;
   SendChunks(
     function(const AData: PPointer; const ACount: PNativeInt): Boolean
     begin
+      if LNeedRange then
+      begin
+        // 普通流查询 Size 也可能执行 Seek，必须和首次定位一起等到本消息出队。
+        LNeedRange := False;
+        AdjustStreamRange(LBody.Size, LOffset, LCount);
+        if LCount > 0 then LBody.Position := LOffset;
+      end;
       if LCount <= 0 then Exit(False);
+      if LBuffer = nil then SetLength(LBuffer, TCrossConnectionBase.SND_BUF_SIZE);
       AData^ := @LBuffer[0];
       ACount^ := LBody.Read(LBuffer[0], Min(LCount, TCrossConnectionBase.SND_BUF_SIZE));
       // 已声明的剩余长度尚未读完，不能把提前 EOF 当成成功终帧。
